@@ -1,0 +1,106 @@
+---
+- name: Configure the disposable K3s server and private registry trust
+  hosts: node
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install host dependencies
+      ansible.builtin.dnf:
+        name: [python3-boto3, iptables, container-selinux]
+        state: present
+
+    - name: Create private K3s configuration directory
+      ansible.builtin.file:
+        path: /etc/rancher/k3s
+        state: directory
+        mode: '0700'
+
+    - name: Install registry public CA
+      ansible.builtin.copy:
+        src: '{{ registry_ca_source }}'
+        dest: /etc/rancher/k3s/registry-ca.crt
+        mode: '0600'
+      notify: Restart K3s
+
+    - name: Install guest credential helper
+      ansible.builtin.copy:
+        src: aws-k3s-lab/provision_registry.py
+        dest: /etc/rancher/k3s/provision_registry.py
+        mode: '0700'
+
+    # Secret values travel from SSM to this guest only, never via module transport.
+    - name: Render containerd registry credentials on the guest
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, /etc/rancher/k3s/provision_registry.py,
+               '{{ registry_region }}', '{{ registry_parameters }}', '{{ registry_endpoint }}']
+      register: registry_credentials
+      changed_when: "registry_credentials.stdout == 'changed'"
+      no_log: true
+      notify: Restart K3s
+
+    - name: Configure the single server
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/config.yaml
+        mode: '0600'
+        content: |
+          write-kubeconfig-mode: "0600"
+          disable: [traefik, servicelb]
+          cluster-cidr: {{ pod_cidr }}
+          service-cidr: {{ service_cidr }}
+          cluster-dns: {{ service_cidr.split('/')[0].rsplit('.', 1)[0] }}.10
+          selinux: true
+          secrets-encryption: true
+      notify: Restart K3s
+
+    - name: Download the pinned K3s executable
+      ansible.builtin.get_url:
+        url: 'https://github.com/k3s-io/k3s/releases/download/{{ k3s_version }}/k3s'
+        dest: /usr/local/bin/k3s
+        checksum: 'sha256:{{ k3s_sha256 }}'
+        mode: '0755'
+      notify: Restart K3s
+
+    - name: Download the pinned official installer
+      ansible.builtin.get_url:
+        url: 'https://raw.githubusercontent.com/k3s-io/k3s/{{ k3s_version }}/install.sh'
+        dest: /etc/rancher/k3s/install.sh
+        checksum: 'sha256:{{ installer_sha256 }}'
+        mode: '0700'
+
+    - name: Install official service and SELinux policy
+      ansible.builtin.command:
+        argv: [sh, /etc/rancher/k3s/install.sh]
+        creates: /etc/systemd/system/k3s.service
+      environment:
+        INSTALL_K3S_VERSION: '{{ k3s_version }}'
+        INSTALL_K3S_SKIP_DOWNLOAD: binary
+        INSTALL_K3S_SKIP_START: 'true'
+        INSTALL_K3S_EXEC: server
+
+    - name: Install bounded acceptance helper
+      ansible.builtin.copy:
+        src: aws-k3s-lab/observe.py
+        dest: /etc/rancher/k3s/observe.py
+        mode: '0700'
+
+    - name: Enable K3s
+      ansible.builtin.systemd_service:
+        name: k3s
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Apply pending configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for healthy API and schedulable node
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, /etc/rancher/k3s/observe.py, ready]
+      changed_when: false
+
+  handlers:
+    - name: Restart K3s
+      ansible.builtin.systemd_service:
+        name: k3s
+        state: restarted
+        daemon_reload: true

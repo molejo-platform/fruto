@@ -55,3 +55,9 @@ that crosses the runner and its harnesses. Run the Kind harness only when its
 Docker, cluster, installation, and cleanup behavior is part of the change.
 Use `just quality-report` to inspect maintainability pressure. It is diagnostic;
 do not split a cohesive file merely to reduce its line count.
+
+## Infrastructure labs
+
+Disposable AWS test stacks, OpenTofu and Ansible belong in
+[`testing/labs/`](testing/labs/README.md). Read its AGENTS.md and run
+`just lab-check` when changing them. Keep cloud effects outside Go product profiles.

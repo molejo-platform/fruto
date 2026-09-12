@@ -1,0 +1,155 @@
+---
+- name: Configure a disposable registry without transporting credentials through S3
+  hosts: registry
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install runtime and provisioning dependencies
+      ansible.builtin.dnf:
+        name: [docker, openssl, httpd-tools, python3-boto3]
+        state: present
+
+    - name: Enable the distribution-provided Docker daemon
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Create private configuration and image directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0700'
+      loop: [/etc/molejo-registry, /var/lib/molejo-registry]
+
+    - name: Install provisioning-only credential helper
+      ansible.builtin.copy:
+        src: aws-registry-lab/provision_credentials.py
+        dest: /etc/molejo-registry/provision_credentials.py
+        mode: '0700'
+
+    # Only the provisioning helper reads Parameter Store. Neither Ansible's
+    # controller nor its S3 module transport receives password/hash values.
+    - name: Reconcile htpasswd from the instance-scoped Parameter Store grant
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - /etc/molejo-registry/provision_credentials.py
+          - '{{ registry_region }}'
+          - '{{ registry_parameters }}'
+      register: credentials_result
+      changed_when: "credentials_result.stdout == 'changed'"
+      no_log: true
+      notify: Restart registry
+
+    - name: Generate a private lab CA on the instance
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -newkey
+          - rsa:2048
+          - -nodes
+          - -days
+          - '7'
+          - -subj
+          - /CN=Molejo disposable registry lab CA
+          - -addext
+          - basicConstraints=critical,CA:TRUE
+          - -addext
+          - keyUsage=critical,keyCertSign,cRLSign
+          - -keyout
+          - /etc/molejo-registry/ca.key
+          - -out
+          - /etc/molejo-registry/ca.crt
+        creates: /etc/molejo-registry/ca.crt
+
+    - name: Configure server certificate identity
+      ansible.builtin.copy:
+        dest: /etc/molejo-registry/server.ext
+        mode: '0600'
+        content: |
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectKeyIdentifier=hash
+          authorityKeyIdentifier=keyid,issuer
+          subjectAltName=DNS:localhost,IP:127.0.0.1,IP:{{ registry_private_ip }}
+
+    - name: Generate the server key and CSR
+      ansible.builtin.command:
+        argv: [openssl, req, -new, -newkey, 'rsa:2048', -nodes, -subj, /CN=localhost,
+               -keyout, /etc/molejo-registry/server.key, -out, /etc/molejo-registry/server.csr]
+        creates: /etc/molejo-registry/server.key
+
+    - name: Sign the server certificate
+      ansible.builtin.command:
+        argv: [openssl, x509, -req, -days, '3', -in, /etc/molejo-registry/server.csr,
+               -CA, /etc/molejo-registry/ca.crt, -CAkey, /etc/molejo-registry/ca.key,
+               -CAcreateserial, -extfile, /etc/molejo-registry/server.ext,
+               -out, /etc/molejo-registry/server.crt]
+        creates: /etc/molejo-registry/server.crt
+      notify: Restart registry
+
+    - name: Restrict key files
+      ansible.builtin.file:
+        path: '/etc/molejo-registry/{{ item }}'
+        mode: '0600'
+      loop: [ca.key, server.key]
+
+    - name: Configure Distribution
+      ansible.builtin.template:
+        src: aws-registry-lab/templates/config.yml.j2
+        dest: /etc/molejo-registry/config.yml
+        mode: '0600'
+      notify: Restart registry
+
+    - name: Configure the bounded systemd service
+      ansible.builtin.template:
+        src: aws-registry-lab/templates/registry.service.j2
+        dest: /etc/systemd/system/molejo-registry-lab.service
+        mode: '0644'
+      notify: Restart registry
+
+    - name: Check the pinned image is present
+      ansible.builtin.command:
+        argv: [docker, image, inspect, '{{ registry_image }}']
+      register: image_exists
+      changed_when: false
+      failed_when: image_exists.rc not in [0, 1]
+
+    - name: Pull the pinned Distribution image
+      ansible.builtin.command:
+        argv: [docker, pull, '{{ registry_image }}']
+      when: image_exists.rc == 1
+      changed_when: true
+
+    - name: Enable registry
+      ansible.builtin.systemd_service:
+        name: molejo-registry-lab
+        enabled: true
+        state: started
+        daemon_reload: true
+
+    - name: Apply pending restart
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for TLS listener
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 5000
+        timeout: 60
+
+    - name: Fetch public CA into private local working set
+      ansible.builtin.fetch:
+        src: /etc/molejo-registry/ca.crt
+        dest: '{{ registry_ca_destination }}'
+        flat: true
+
+  handlers:
+    - name: Restart registry
+      ansible.builtin.systemd_service:
+        name: molejo-registry-lab
+        state: restarted
+        daemon_reload: true

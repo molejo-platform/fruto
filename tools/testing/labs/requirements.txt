@@ -1,0 +1,2 @@
+boto3==1.43.93
+ansible-core==2.20.9

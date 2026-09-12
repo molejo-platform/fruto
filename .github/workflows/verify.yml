@@ -40,5 +40,11 @@ jobs:
         with:
           just-version: "1.57.0"
 
+      - name: Verify infrastructure lab tooling without AWS
+        run: |
+          python3 -m venv .local/venvs/aws-lab
+          .local/venvs/aws-lab/bin/python -m pip install -r tools/testing/labs/requirements-test.txt
+          just lab-check
+
       - name: Verify repository
         run: just ci

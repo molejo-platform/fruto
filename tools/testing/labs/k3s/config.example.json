@@ -1,0 +1,27 @@
+{
+  "registry": {
+    "aws_profile": "YOUR_PROFILE",
+    "aws_region": "YOUR_REGION",
+    "expected_account_id": "YOUR_ACCOUNT_ID",
+    "vpc_id": "YOUR_VPC_ID",
+    "subnet_id": "YOUR_PUBLIC_SUBNET_ID",
+    "instance_profile": "YOUR_INSTANCE_PROFILE",
+    "ami_id": "YOUR_AL2023_X86_64_AMI_ID",
+    "ansible_bucket": "YOUR_EXISTING_TRANSPORT_BUCKET",
+    "parameter_prefix": "/molejo/lab",
+    "run_id": "lab-unique-run-id",
+    "registry_image": "docker.io/library/registry@sha256:REPLACE_WITH_VERIFIED_DIGEST",
+    "instance_type": "t3.micro",
+    "disk_gib": 12
+  },
+  "k3s_version": "REPLACE_WITH_EXACT_K3S_RELEASE",
+  "k3s_sha256": "REPLACE_WITH_BINARY_SHA256",
+  "installer_sha256": "REPLACE_WITH_RELEASE_INSTALLER_SHA256",
+  "node_instance_profile": "YOUR_SSM_INSTANCE_PROFILE",
+  "node_ami_id": "YOUR_AL2023_X86_64_AMI_ID",
+  "node_instance_type": "t3.small",
+  "node_disk_gib": 16,
+  "pod_cidr": "10.42.0.0/16",
+  "service_cidr": "10.43.0.0/16",
+  "cycle_timeout": 3600
+}

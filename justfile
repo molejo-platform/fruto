@@ -113,3 +113,8 @@ verify: mod-check generate fmt-check lint frontend-check test integration-test c
 ci: verify
     git diff --check
     git diff --exit-code
+
+# Offline checks for disposable AWS infrastructure tooling.
+lab-check:
+    .local/venvs/aws-lab/bin/ruff check tools/testing/labs
+    PYTHONPATH=. .local/venvs/aws-lab/bin/python -m pytest -q tools/testing/labs

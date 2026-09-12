@@ -1,0 +1,16 @@
+[Unit]
+Description=Molejo disposable registry
+After=network-online.target docker.service
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=120
+ExecStartPre=-/usr/bin/docker rm -f molejo-registry-lab
+ExecStart=/usr/bin/docker run --name molejo-registry-lab --log-driver=local --log-opt=max-size=10m --log-opt=max-file=2 --memory=512m -e OTEL_TRACES_EXPORTER=none -p 127.0.0.1:5000:5000 -p {{ registry_private_ip }}:5000:5000 -v /etc/molejo-registry/config.yml:/etc/molejo-registry/config.yml:ro,Z -v /etc/molejo-registry/htpasswd:/etc/molejo-registry/htpasswd:ro,Z -v /etc/molejo-registry/server.crt:/etc/molejo-registry/server.crt:ro,Z -v /etc/molejo-registry/server.key:/etc/molejo-registry/server.key:ro,Z -v /var/lib/molejo-registry:/var/lib/registry:Z {{ registry_image }} /etc/molejo-registry/config.yml
+ExecStop=/usr/bin/docker stop -t 10 molejo-registry-lab
+
+[Install]
+WantedBy=multi-user.target

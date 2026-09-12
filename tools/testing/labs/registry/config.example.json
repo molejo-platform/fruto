@@ -1,0 +1,15 @@
+{
+  "aws_profile": "YOUR_PROFILE",
+  "aws_region": "YOUR_REGION",
+  "expected_account_id": "YOUR_ACCOUNT_ID",
+  "vpc_id": "YOUR_VPC_ID",
+  "subnet_id": "YOUR_PUBLIC_SUBNET_ID",
+  "instance_profile": "YOUR_INSTANCE_PROFILE",
+  "ami_id": "YOUR_AL2023_X86_64_AMI_ID",
+  "ansible_bucket": "YOUR_EXISTING_TRANSPORT_BUCKET",
+  "parameter_prefix": "/molejo/lab",
+  "run_id": "registry-unique-run-id",
+  "registry_image": "docker.io/library/registry@sha256:REPLACE_WITH_VERIFIED_DIGEST",
+  "instance_type": "t3.micro",
+  "disk_gib": 12
+}

@@ -161,3 +161,11 @@ SHA-256 do conteúdo. O script não altera DNS, Gateway, rotas ou TLS.
 - Use mensagens no padrão Conventional Commits em inglês.
 - Adicione um corpo ao commit quando a alteração envolver mais de três arquivos.
 - Adicione ao stage somente os arquivos pertencentes à alteração.
+
+## Ferramentas de laboratório de infraestrutura
+
+Para infraestrutura de testes em Python, OpenTofu e Ansible, siga o
+[guia de desenvolvimento dos labs](../../tools/testing/labs/README.md). Instale
+as dependências fixadas e execute `just lab-check` e `just script-check`. O CI
+executa o gate local sem credenciais cloud; ciclos reais exigem entradas AWS
+explícitas e remoção verificada. Estas stacks pertencem ao Molejo, não ao Foundation.
