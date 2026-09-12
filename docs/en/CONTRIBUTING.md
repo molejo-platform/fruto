@@ -154,7 +154,7 @@ Kind, K3s, Registry, Gateway, TLS, storage, metrics, and public-edge harness.
 ## Infrastructure lab tooling
 
 For Python, OpenTofu and Ansible test infrastructure, follow the
-[lab development guide](../../tools/testing/labs/README.md). Install its pinned
-dependencies and run `just lab-check` plus `just script-check`. CI runs the
+[lab development guide](../../tools/testing/labs/README.md). Prepare Python 3.12.14
+with uv 0.11.26 and `uv sync --locked` as documented there, then run `just lab-check` plus `just script-check`. CI runs the
 offline gate without cloud credentials; live cycles require explicit AWS inputs
 and verified teardown. These stacks are owned by Molejo, not Foundation.

@@ -117,4 +117,5 @@ ci: verify
 # Offline checks for disposable AWS infrastructure tooling.
 lab-check:
     .local/venvs/aws-lab/bin/ruff check tools/testing/labs
-    PYTHONPATH=. .local/venvs/aws-lab/bin/python -m pytest -q tools/testing/labs
+    .local/venvs/aws-lab/bin/ruff format --check tools/testing/labs
+    UV_CACHE_DIR="$PWD/.local/cache/uv" PYTHONPATH=. .local/venvs/aws-lab/bin/python -m pytest -q tools/testing/labs

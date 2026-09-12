@@ -108,8 +108,15 @@ and arbitrary SSM output are not automatically copied to reports.
 Read `AGENTS.md` here and the registry helper instructions before editing.
 Keep pure input/network rules in `model.py`, cloud effects in `cluster.py`,
 composition in `cli.py`, and acceptance in `verify.py` / the guest helper.
-Sharing proven AWS and teardown helpers is intentional; no general provisioner
-interface or product-conformance dependency is introduced.
+Registry and K3s compose the concrete EC2/OpenTofu helper in `../compute.py`;
+K3s alone owns registry-ingress recovery and validation. Node configuration uses
+internal composition but its persisted child configuration remains flat and
+compatible with version-1 journals. No general provisioner interface is introduced.
+
+Remote checks validate the exact fields and boolean success values for `ready`,
+`exercise`, `negative` and `resources` before recording observations or approval.
+An exercise must return the digest of its requested image. Unknown fields, wrong
+types and failed values are rejected; the guest response format is unchanged.
 
 ```sh
 just lab-check

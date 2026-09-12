@@ -14,15 +14,61 @@ def test_isolated_checkout_entrypoints_and_assets(tmp_path):
     source = ROOT / "tools/testing"
     destination = target / "tools/testing"
     shutil.copytree(
-        source / "labs", destination / "labs",
+        source / "labs",
+        destination / "labs",
         ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", ".ruff_cache", ".terraform"),
     )
+    env = {
+        **os.environ,
+        "PYTHONPATH": "",
+        "PATH": str(Path(sys.executable).parent) + ":" + os.environ["PATH"],
+        "UV_PROJECT_ENVIRONMENT": str(target / ".local/venvs/aws-lab"),
+    }
     for name in ("registry-lab.sh", "k3s-lab.sh"):
         shutil.copy2(source / name, destination / name)
-        env = {**os.environ, "PYTHONPATH": "", "PATH": str(Path(sys.executable).parent) + ":" + os.environ["PATH"]}
+        missing = subprocess.run(
+            [str(destination / name), "--help"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert missing.returncode == 1
+        assert "Lab environment missing" in missing.stderr
+        assert "README.md" in missing.stderr
+    # Setup has already warmed uv's cache. Checks never download dependencies.
+    subprocess.run(
+        [
+            "uv",
+            "sync",
+            "--project",
+            str(destination / "labs"),
+            "--locked",
+            "--offline",
+            "--no-python-downloads",
+            "--python",
+            sys.executable,
+            "--group",
+            "dev",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    for name in ("registry-lab.sh", "k3s-lab.sh"):
         result = subprocess.run(
-            [str(destination / name), "--help"], cwd=tmp_path, env=env,
-            capture_output=True, text=True, timeout=30, check=False,
+            [str(destination / name), "--help"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
         )
         assert result.returncode == 0, result.stderr
         assert "cycle" in result.stdout
@@ -38,6 +84,9 @@ for path in (
     assert (ROOT / 'tools/testing/labs' / path).is_file(), path
 """
     subprocess.run(
-        [sys.executable, "-c", check, str(target)], cwd=tmp_path,
-        env={**env, "PYTHONPATH": str(target)}, check=True, timeout=30,
+        [str(target / ".local/venvs/aws-lab/bin/python"), "-c", check, str(target)],
+        cwd=tmp_path,
+        env={**env, "PYTHONPATH": str(target)},
+        check=True,
+        timeout=30,
     )

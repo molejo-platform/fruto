@@ -17,13 +17,13 @@ Foundation remains responsible for its reference installation artifacts.
 
 ## Local development
 
-From the Molejo root, install Python >=3.12 and the pinned dependencies:
+Use uv **0.11.26** and Python **3.12.14**, the versions used by CI. From the
+Molejo root, prepare this checkout's environment from the committed lock:
 
 ```sh
-uv venv .local/venvs/aws-lab
-uv pip install --python .local/venvs/aws-lab/bin/python \
-  -r tools/testing/labs/requirements.txt \
-  -r tools/testing/labs/requirements-test.txt
+export UV_CACHE_DIR="$PWD/.local/cache/uv"
+export UV_PROJECT_ENVIRONMENT="$PWD/.local/venvs/aws-lab"
+uv sync --project tools/testing/labs --python 3.12.14 --locked --group dev
 ANSIBLE_LOCAL_TEMP=/tmp/molejo-lab-ansible \
   .local/venvs/aws-lab/bin/ansible-galaxy collection install \
   -r tools/testing/labs/collections.yml -p .local/ansible-collections
@@ -31,10 +31,24 @@ just lab-check
 just script-check
 ```
 
-`lab-check` runs Ruff and offline unit tests, including checkout isolation. CI
-runs this gate without AWS credentials. Live acceptance uses the separate shell
-entry points and requires explicit configuration and `--apply`; consult each
-lab guide for the remaining binaries and AWS prerequisites.
+`pyproject.toml` owns Python dependencies; `uv.lock` fixes their resolution.
+The Ansible collection and OpenTofu providers keep their separate locks.
+Guest Python remains managed by the playbooks. Preparation may download packages;
+`lab-check` runs Ruff lint, Ruff format checking and pytest without AWS access.
+Its isolated-checkout test creates its own environment using the prepared uv cache
+with `--offline`; it neither copies the current environment nor downloads packages.
+
+The wrappers require `.local/venvs/aws-lab/bin/python` in their own checkout,
+including for `--help`, and work when invoked outside the repository root.
+They never fall back to a global Python. Live acceptance uses these shell entry
+points with explicit configuration and `--apply`; consult each lab guide for
+external binaries and AWS prerequisites.
+
+When stack preparation, paths or dependencies change, also check both Ansible
+playbooks with `--syntax-check` and both stacks with `tofu fmt -check`.
+Run `tofu init -backend=false -lockfile=readonly -input=false` followed by
+`tofu validate` in temporary copies of each stack, retaining its provider lock.
+These checks may initialize providers but never plan or provision AWS resources.
 
 Keep run inputs and journals in a fresh private directory under `.local/`.
 Never copy virtual environments, old run state, credentials or evidence between
@@ -66,3 +80,28 @@ of the registry ingress and three run parameters, and absence of the temporary
 IAM role/profile and transport bucket. Existing network configuration matched the
 pre-run snapshot. Credential checks found no matches in the examined source,
 state or reports. Private acceptance evidence stays under ignored `.local/`.
+
+## Refactor acceptance — 2026-09-12
+
+A clean checkout reproduced the locked setup with uv 0.11.26 and Python 3.12.14.
+All 141 offline tests, Ruff lint/format, ShellCheck, both Ansible syntax checks
+and OpenTofu formatting/validation passed. The complete `just ci` gate passed,
+including generation, distribution, frontend and PostgreSQL integration checks,
+without leaving tracked changes in the validation checkout.
+
+A fresh AWS run exercised standalone Registry planning and the composed K3s
+`plan`, `up`, `verify` and `down` commands. Registry TLS/authentication, digest
+round trips, three distinct cold workload images, DNS/ClusterIP, both service
+restarts, negative-image classification and idempotence passed. Each recorded
+exercise digest matched its requested image under the stricter response checks.
+
+Both active OpenTofu states were backed up privately and removed before `down`.
+Recovery imported the owned compute and K3s ingress, then removed them in
+dependency order. Repeated `down` passed. Independent AWS reads confirmed two
+terminated instances, two absent volumes, two absent security groups, no owned
+ingress rule, three absent parameters and removal of the temporary IAM
+role/profile and transport bucket. The existing network snapshot was unchanged.
+Credential scanning found zero matches in 980 examined source, state and report
+files. Private evidence and recovery backups remain under ignored `.local/`.
+This acceptance establishes infrastructure integration; Molejo product profiles
+and the Kind harness were unchanged.

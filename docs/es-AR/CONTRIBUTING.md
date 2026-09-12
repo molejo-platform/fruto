@@ -172,7 +172,7 @@ solamente el hash SHA-256 del contenido. No modifica DNS, Gateway, rutas ni TLS.
 ## Herramientas de laboratorio de infraestructura
 
 Para infraestructura de pruebas en Python, OpenTofu y Ansible, seguí la
-[guía de desarrollo de los labs](../../tools/testing/labs/README.md). Instalá
-las dependencias fijadas y ejecutá `just lab-check` y `just script-check`. El CI
+[guía de desarrollo de los labs](../../tools/testing/labs/README.md). Prepará Python 3.12.14
+con uv 0.11.26 y `uv sync --locked`, como indica la guía, y ejecutá `just lab-check` y `just script-check`. El CI
 ejecuta el gate local sin credenciales cloud; los ciclos reales requieren entradas
 AWS explícitas y una eliminación verificada. Estas stacks pertenecen a Molejo, no a Foundation.

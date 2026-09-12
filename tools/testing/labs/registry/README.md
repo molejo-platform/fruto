@@ -13,14 +13,9 @@ Requires Python >=3.12, OpenTofu >=1.9,<2, AWS CLI v2, Session Manager Plugin,
 Skopeo and network access to AWS, the provider registry, packages and Docker Hub.
 The tested Python dependencies and Ansible collection are pinned in the parent lab directory.
 
-```sh
-uv venv .local/venvs/aws-lab
-uv pip install --python .local/venvs/aws-lab/bin/python \
-  -r tools/testing/labs/requirements.txt
-ANSIBLE_LOCAL_TEMP=/tmp/registry-lab-ansible \
-  .local/venvs/aws-lab/bin/ansible-galaxy collection install \
-  -r tools/testing/labs/collections.yml -p .local/ansible-collections
-```
+Prepare the checkout using the [locked setup](../README.md#local-development),
+which includes the Python 3.12 controller environment and pinned Ansible collection.
+
 
 Use normal local AWS profiles (including SSO). Never put AWS keys or registry
 passwords into the configuration. Child commands discard inherited AWS key/token
