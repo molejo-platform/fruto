@@ -77,7 +77,10 @@ After interruption or host loss, use the composition's `down` with the recorded
 directory. No config/target overrides are accepted. Recovery does not require a
 clean checkout, build tools, artifacts, reachable guest, or recorded CommandId;
 Docker is needed only if owned local image tags remain in the record. AWS
-credentials and the parent's cleanup tools are still required. It removes the
+credentials and the parent's cleanup tools are still required. Keep the supplied
+transport bucket available until cleanup and any repeated `down` have completed:
+the parent must read it to establish object absence. Remove separately managed
+temporary prerequisites only after that verification. Recovery removes the
 lab without resuming installation. Do not invoke standalone children or remove
 the working directory before cleanup is confirmed.
 
@@ -103,3 +106,32 @@ after failure. They do not establish live AWS or K3s acceptance. A live acceptan
 must record its exact revision, initial/repeated install results, repeated down,
 and independent resource/object absence checks while preserving supplied
 prerequisites and foreign objects. Observation errors never establish absence.
+
+### Recorded acceptance: 2026-09-12
+
+The AWS acceptance passed for source revision
+`c575e9d21f9cef772045df7d09d61b44e75a3279`, version
+`0.0.0-k3s.c575e9d21f9c`, on the existing AL2023/Linux-amd64 K3s lab profile.
+The controller built the CLI, four images and two charts from that revision;
+destination digests, guest checksums and target identity were verified.
+
+Runtime and Control Plane installation each passed twice on the same node with
+the same artifacts, through four validated native results with exit code 0.
+The Console image also passed an automated configuration-readability probe as
+UID 65532 before provisioning. The acceptance exposed and corrected a snapshot
+umask defect; the preceding failed installation remains recorded as failed.
+
+Automatic teardown and repeated `down` passed. Independent AWS reads confirmed
+both instances terminated, both volumes and security groups absent, and all
+three temporary parameters removed. Transport prefixes were empty while the
+supplied bucket, IAM and a foreign sentinel object remained intact. After those
+checks, the separately created acceptance prerequisites and sentinel were
+removed and their absence verified. Existing network configuration was unchanged.
+Owned local image tags, probe containers and build scratch were removed.
+
+Local validation passed 190 lab tests, Ruff, ShellCheck, Ansible syntax checks,
+distribution tests and documentation link contracts. No shared product or Kind
+behavior changed, so Kind was not rerun for this increment. This evidence covers
+basic installation and its teardown on that revision/target; it does not establish
+application conformance, general upgrade safety or production readiness. Detailed
+records remain private under ignored `.local/` and are not committed.
