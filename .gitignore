@@ -10,3 +10,6 @@ dist/
 .pnpm-store/
 apps/console-web/test-results/
 .local/
+
+# Conformance evidence from the former README example.
+/.conformance-results/

@@ -94,13 +94,14 @@ evidence is written to a private temporary directory whose path is printed at th
 end. Set a parent directory when evidence must survive host cleanup:
 
 ```bash
-MOLEJO_CONFORMANCE_OUTPUT_DIR="$PWD/.conformance-results" \
+MOLEJO_CONFORMANCE_OUTPUT_DIR="$PWD/.local/conformance-results" \
   just molejo-conformance kind
 ```
 
-The harness does not remove this persistent output, and the example directory is
-not covered by a repository ignore rule. Keep it private, do not commit it, and
-remove it after retaining the required CI or release evidence.
+The example directory is covered by the repository's `.local/` ignore rule. The
+former `.conformance-results/` path is also ignored to prevent accidental commits.
+The harness does not remove this persistent output. Keep it private, do not
+commit it, and remove it after retaining the required CI or release evidence.
 
 ## Plan and run against an existing cluster
 
