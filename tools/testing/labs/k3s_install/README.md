@@ -37,6 +37,10 @@ then packages the two charts with `conformance-bundle`. Version is
 `0.0.0-k3s.<first-12-commit-characters>`. Local Docker tags are run-specific and
 removed at finalization; shared Docker build caches remain available.
 
+The snapshot root remains 0700. Its tracked source files keep normal Git checkout
+modes (0644/0755), because Docker COPY preserves those modes in non-root images.
+Private records and transport files continue to use the restrictive lab umask.
+
 Pass `--storage-class <name>` on `cycle` only when selecting an existing class.
 Otherwise the CLI resolves the cluster default. Installation uses the guest's
 `/etc/rancher/k3s/k3s.yaml`, explicit `default` context and loopback API endpoint.

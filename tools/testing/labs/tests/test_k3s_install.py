@@ -434,11 +434,21 @@ def test_snapshot_pins_build_source_when_working_checkout_changes(record, tmp_pa
 
     git("init", "--initial-branch=main")
     (repository / "source.txt").write_text("original revision")
-    git("add", "source.txt")
+    (repository / "run.sh").write_text("#!/bin/sh\nexit 0\n")
+    (repository / "run.sh").chmod(0o755)
+    git("add", "source.txt", "run.sh")
     git("-c", "user.name=Lab Test", "-c", "user.email=lab@example.test", "commit", "-m", "fixture")
     monkeypatch.setattr(artifacts, "ROOT", repository)
     (record.path / "scratch").mkdir()
-    head, source = artifacts.snapshot(record)
+    previous = os.umask(0o077)
+    try:
+        head, source = artifacts.snapshot(record)
+        assert os.umask(0o077) == 0o077
+    finally:
+        os.umask(previous)
+    assert source.stat().st_mode & 0o777 == 0o700
+    assert (source / "source.txt").stat().st_mode & 0o777 == 0o644
+    assert (source / "run.sh").stat().st_mode & 0o777 == 0o755
     assert head == git("rev-parse", "HEAD")
     (repository / "source.txt").write_text("user edit during AWS cycle")
     assert (source / "source.txt").read_text() == "original revision"
@@ -448,3 +458,16 @@ def test_snapshot_pins_build_source_when_working_checkout_changes(record, tmp_pa
         artifacts.revision(repository, diagnostic)
     assert "source.txt" in diagnostic.read_text()
     assert (repository / "source.txt").read_text() == "user edit during AWS cycle"
+
+
+def test_snapshot_failure_restores_private_umask(record, monkeypatch):
+    (record.path / "scratch").mkdir()
+    monkeypatch.setattr(artifacts, "revision", lambda **kwargs: "a" * 40)
+    monkeypatch.setattr(artifacts, "command", Mock(side_effect=LabError("clone failed")))
+    previous = os.umask(0o077)
+    try:
+        with pytest.raises(LabError, match="clone failed"):
+            artifacts.snapshot(record)
+        assert os.umask(0o077) == 0o077
+    finally:
+        os.umask(previous)

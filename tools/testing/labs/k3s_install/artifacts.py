@@ -36,12 +36,19 @@ def revision(root=None, status_path=None):
 def snapshot(record):
     head = revision(status_path=record.path / "source-status.txt")
     source = record.path / "scratch/source"
-    command(
-        ["git", "clone", "--shared", "--no-checkout", str(ROOT), str(source)],
-        os.environ.copy(),
-        120,
-    )
-    command(["git", "checkout", "--detach", head], os.environ.copy(), 120, cwd=source)
+    source.mkdir(mode=0o700)
+    # Git honors umask, and Docker COPY preserves file modes. Source files need
+    # their normal readable modes for non-root images, inside the private root.
+    previous = os.umask(0o022)
+    try:
+        command(
+            ["git", "clone", "--shared", "--no-checkout", str(ROOT), str(source)],
+            os.environ.copy(),
+            120,
+        )
+        command(["git", "checkout", "--detach", head], os.environ.copy(), 120, cwd=source)
+    finally:
+        os.umask(previous)
     if revision(source, record.path / "source-status.txt") != head:
         raise LabError("source snapshot differs from selected revision")
     return head, source
