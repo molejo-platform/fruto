@@ -418,3 +418,33 @@ def test_local_cleanup_is_retryable_and_never_prunes_foreign_images(record, monk
 def test_missing_or_malformed_payload_is_not_an_install_result(payload):
     with pytest.raises(ValueError):
         model.validate_result(request(), json.loads(payload))
+
+
+def test_snapshot_pins_build_source_when_working_checkout_changes(record, tmp_path, monkeypatch):
+    repository = tmp_path / "repository"
+    repository.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repository), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "--initial-branch=main")
+    (repository / "source.txt").write_text("original revision")
+    git("add", "source.txt")
+    git("-c", "user.name=Lab Test", "-c", "user.email=lab@example.test", "commit", "-m", "fixture")
+    monkeypatch.setattr(artifacts, "ROOT", repository)
+    (record.path / "scratch").mkdir()
+    head, source = artifacts.snapshot(record)
+    assert head == git("rev-parse", "HEAD")
+    (repository / "source.txt").write_text("user edit during AWS cycle")
+    assert (source / "source.txt").read_text() == "original revision"
+    assert artifacts.revision(source) == head
+    diagnostic = record.path / "source-status.txt"
+    with pytest.raises(LabError, match="clean checkout"):
+        artifacts.revision(repository, diagnostic)
+    assert "source.txt" in diagnostic.read_text()
+    assert (repository / "source.txt").read_text() == "user edit during AWS cycle"

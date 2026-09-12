@@ -21,13 +21,30 @@ def checksum(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def revision():
+def revision(root=None, status_path=None):
+    root = root or ROOT
     env = os.environ.copy()
-    status, _ = command(["git", "status", "--porcelain"], env, cwd=ROOT)
+    status, _ = command(["git", "status", "--porcelain"], env, cwd=root)
     if status.strip():
+        if status_path:
+            status_path.write_text(status)
         raise LabError("installation build requires a clean checkout")
-    head, _ = command(["git", "rev-parse", "HEAD"], env, cwd=ROOT)
+    head, _ = command(["git", "rev-parse", "HEAD"], env, cwd=root)
     return head.strip()
+
+
+def snapshot(record):
+    head = revision(status_path=record.path / "source-status.txt")
+    source = record.path / "scratch/source"
+    command(
+        ["git", "clone", "--shared", "--no-checkout", str(ROOT), str(source)],
+        os.environ.copy(),
+        120,
+    )
+    command(["git", "checkout", "--detach", head], os.environ.copy(), 120, cwd=source)
+    if revision(source, record.path / "source-status.txt") != head:
+        raise LabError("source snapshot differs from selected revision")
+    return head, source
 
 
 def prepare(record):
@@ -44,11 +61,11 @@ def prepare(record):
     ):
         if not shutil.which(name):
             raise LabError("missing dependency: " + name)
-    head = revision()
-    version = version_for(head)
-    record.data.update(revision=head, version=version)
     scratch = record.path / "scratch"
     scratch.mkdir(mode=0o700)
+    head, source = snapshot(record)
+    version = version_for(head)
+    record.data.update(revision=head, version=version)
     env = os.environ | {
         "CGO_ENABLED": "0",
         "GOOS": "linux",
@@ -70,7 +87,7 @@ def prepare(record):
         ],
         env,
         1800,
-        cwd=ROOT,
+        cwd=source,
     )
     record.data["cli_sha256"] = checksum(scratch / "molejoctl")
     for name, dockerfile in IMAGES.items():
@@ -100,7 +117,7 @@ def prepare(record):
             ],
             env,
             1800,
-            cwd=ROOT,
+            cwd=source,
         )
         observed, _ = command(
             ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", tag], env
@@ -108,7 +125,7 @@ def prepare(record):
         if observed.strip() != "linux/amd64":
             raise LabError("built image has incorrect architecture")
         command(["docker", "save", "--output", str(scratch / (name + ".tar")), tag], env)
-    if revision() != head:
+    if revision(source, record.path / "source-status.txt") != head:
         raise LabError("checkout revision changed during preparation")
     record.save()
 
@@ -204,7 +221,8 @@ def publish(record, registry):
 
 
 def bundle(record):
-    if revision() != record.data["revision"]:
+    source = record.path / "scratch/source"
+    if revision(source, record.path / "source-status.txt") != record.data["revision"]:
         raise LabError("checkout differs from built revision")
     scratch = record.path / "scratch"
     args = [
@@ -218,7 +236,7 @@ def bundle(record):
     ]
     for name in IMAGES:
         args += ["--image", name + "=" + record.data["images"][name]]
-    command(args, os.environ.copy(), 900, cwd=ROOT / "tools")
+    command(args, os.environ.copy(), 900, cwd=source / "tools")
     for name in CHARTS.values():
         shutil.copyfile(
             scratch / "charts" / f"{name}-{record.data['version']}.tgz", scratch / (name + ".tgz")

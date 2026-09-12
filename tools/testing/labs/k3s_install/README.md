@@ -28,7 +28,10 @@ tools/testing/molejo-k3s-install.sh down --apply \
 ```
 
 Every cycle needs a new directory and new lab run ID. `cycle` requires a clean
-checkout, builds Linux/amd64 CLI and four Molejo images, publishes them through
+checkout and creates a private detached Git snapshot of that revision. CLI,
+images, charts and guest helpers use that snapshot, so later working-checkout
+edits cannot change their source during a long AWS cycle. It builds the
+Linux/amd64 CLI and four Molejo images, publishes them through
 the private TLS/authenticated Registry tunnel, verifies destination digests,
 then packages the two charts with `conformance-bundle`. Version is
 `0.0.0-k3s.<first-12-commit-characters>`. Local Docker tags are run-specific and

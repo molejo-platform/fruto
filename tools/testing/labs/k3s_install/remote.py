@@ -7,7 +7,6 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
-from pathlib import Path
 
 from tools.testing.labs.k3s.cluster import Cluster
 from tools.testing.labs.k3s.model import Config
@@ -73,7 +72,12 @@ def transfer(record, node, files):
     if sys.platform == "darwin":
         env["OBJC_DISABLE_INITIALIZE_FORK_SAFETY"] = "YES"
     command(
-        ["ansible-playbook", "-i", str(path), str(Path(__file__).with_name("transfer.yml"))],
+        [
+            "ansible-playbook",
+            "-i",
+            str(path),
+            str(record.path / "scratch/source/tools/testing/labs/k3s_install/transfer.yml"),
+        ],
         env,
         node.c.timeout,
     )
@@ -111,7 +115,7 @@ def execute(record, node, action, invocation=None):
 
 
 def prepare(record, node):
-    source = Path(__file__).parent
+    source = record.path / "scratch/source/tools/testing/labs/k3s_install"
     files = {name: record.path / "scratch" / name for name in record.data["files"]}
     files.update({name: source / name for name in ("guest.py", "model.py")})
     transfer(record, node, files)
