@@ -4,7 +4,7 @@ import importlib.util
 import io
 import json
 import tarfile
-from dataclasses import replace
+from dataclasses import asdict, replace
 from unittest.mock import Mock, call
 
 import pytest
@@ -44,9 +44,9 @@ def test_separate_ownership_shared_credential_reference(config):
     config.validate()
     node, registry = config.node_config(), config.registry_config()
     assert node.parameter_root == registry.parameter_root
-    assert node.tags != registry.tags and node.run_id != registry.run_id
-    assert node.instance_profile != registry.instance_profile
-    assert node.aws_region == "eu-west-1"
+    assert node.tags != registry.tags and node.inputs.run_id != registry.run_id
+    assert node.inputs.instance_profile != registry.instance_profile
+    assert node.inputs.aws_region == "eu-west-1"
 
 
 @pytest.mark.parametrize(
@@ -74,7 +74,7 @@ def test_reject_vpc_overlap():
 
 
 def test_cleanup_reverse_order(config, tmp_path):
-    j = Journal(tmp_path / "run", config)
+    j = Journal(tmp_path / "run", asdict(config))
     parent = Mock()
     cleanup(j, parent.node, parent.registry)
     assert parent.mock_calls == [call.node.down(), call.registry.down()]
@@ -82,7 +82,7 @@ def test_cleanup_reverse_order(config, tmp_path):
 
 
 def test_failed_node_cleanup_preserves_registry(config, tmp_path):
-    j = Journal(tmp_path / "run", config)
+    j = Journal(tmp_path / "run", asdict(config))
     node, registry = Mock(), Mock()
     node.down.side_effect = LabError("compute still exists")
     with pytest.raises(LabError):
@@ -106,9 +106,14 @@ def test_executable_fixture_integrity(tmp_path):
 
 
 def test_rule_boundaries(config, tmp_path):
-    j = Journal(tmp_path / "node", config.node_config())
+    j = Journal(tmp_path / "node", config.node_config().record())
     j.data.update(sg_ids=["sg-node"], registry_binding={"sg_id": "sg-registry"})
-    aws = Mock(c=config.node_config(), j=j)
+    aws = Mock(
+        c=config.node_config().inputs,
+        j=j,
+        tags=config.node_config().tags,
+        parameter_root=config.node_config().parameter_root,
+    )
     node = Cluster(aws, config, Mock())
     rule = {
         "GroupId": "sg-registry",
@@ -117,7 +122,7 @@ def test_rule_boundaries(config, tmp_path):
         "FromPort": 5000,
         "ToPort": 5000,
         "ReferencedGroupInfo": {"GroupId": "sg-node"},
-        "Tags": [{"Key": k, "Value": v} for k, v in aws.c.tags.items()],
+        "Tags": [{"Key": k, "Value": v} for k, v in aws.tags.items()],
     }
     node.validate_rule(rule)
     for altered in [
@@ -165,27 +170,45 @@ def test_failed_kubernetes_query_is_not_absence(monkeypatch):
 
 
 def test_ingress_recovery_only_imports_validated_owned_rule(config, tmp_path):
-    j = Journal(tmp_path / "node", config.node_config())
+    j = Journal(tmp_path / "node", config.node_config().record())
     j.data.update(sg_ids=["sg-node"], registry_binding={"sg_id": "sg-registry"})
-    node = Cluster(Mock(c=config.node_config(), j=j), config, Mock())
-    node.rules = Mock(return_value=[{"SecurityGroupRuleId": "sgr-owned"}])
+    node = Cluster(
+        Mock(
+            c=config.node_config().inputs,
+            j=j,
+            tags=config.node_config().tags,
+            parameter_root=config.node_config().parameter_root,
+        ),
+        config,
+        Mock(),
+    )
+    node.read_owned_registry_rules = Mock(return_value=[{"SecurityGroupRuleId": "sgr-owned"}])
     node.tofu = Mock()
-    node._recover_extra_state("aws_instance.node\naws_security_group.node")
+    node._recover_registry_ingress("aws_instance.node\naws_security_group.node")
     node.tofu.assert_called_once_with(
         "import", "-input=false", "aws_vpc_security_group_ingress_rule.registry_pull", "sgr-owned"
     )
     node.tofu.reset_mock()
-    node._recover_extra_state("aws_vpc_security_group_ingress_rule.registry_pull")
+    node._recover_registry_ingress("aws_vpc_security_group_ingress_rule.registry_pull")
     node.tofu.assert_not_called()
 
 
 def test_failed_rule_observation_aborts_recovery(config, tmp_path):
-    j = Journal(tmp_path / "node", config.node_config())
-    node = Cluster(Mock(c=config.node_config(), j=j), config, Mock())
-    node.rules = Mock(side_effect=LabError("AWS observation failed"))
+    j = Journal(tmp_path / "node", config.node_config().record())
+    node = Cluster(
+        Mock(
+            c=config.node_config().inputs,
+            j=j,
+            tags=config.node_config().tags,
+            parameter_root=config.node_config().parameter_root,
+        ),
+        config,
+        Mock(),
+    )
+    node.read_owned_registry_rules = Mock(side_effect=LabError("AWS observation failed"))
     node.tofu = Mock()
     with pytest.raises(LabError):
-        node._recover_extra_state("")
+        node._recover_registry_ingress("")
     node.tofu.assert_not_called()
 
 

@@ -1,0 +1,18 @@
+{
+  "aws_profile": "example",
+  "aws_region": "eu-west-1",
+  "expected_account_id": "123456789012",
+  "vpc_id": "vpc-123",
+  "subnet_id": "subnet-123",
+  "instance_profile": "node-profile",
+  "ami_id": "ami-456",
+  "ansible_bucket": "example",
+  "parameter_prefix": "/example",
+  "run_id": "lab-unit-test-k3s",
+  "registry_image": "registry@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "instance_type": "t3.small",
+  "disk_gib": 16,
+  "local_port": 15000,
+  "timeout": 900,
+  "registry_run_id": "lab-unit-test"
+}

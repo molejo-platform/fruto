@@ -19,7 +19,7 @@ from tools.testing.labs.registry.verify import verify as verify_registry
 
 from .cluster import Cluster
 from .model import Config
-from .verify import observe, verify
+from .verify import run_remote_check, verify
 
 
 def cleanup(j, node, registry):
@@ -52,19 +52,35 @@ def run(args):
             raise LabError("--config is required for a new run")
         config = Config(**json.loads(args.config.read_text()))
         config.validate()
-        j = Journal(args.run_dir, config)
+        j = Journal(args.run_dir, asdict(config))
     config.validate()
     with ExitStack() as locks:
         locks.enter_context(j.lock())
         # Children are created lazily, so interrupted parent creation remains recoverable.
         children = []
-        for name, c in [("registry", config.registry_config()), ("node", config.node_config())]:
+        registry_config, node_config = config.registry_config(), config.node_config()
+        for name, inputs, tags, parameter_root, record in [
+            (
+                "registry",
+                registry_config,
+                registry_config.tags,
+                registry_config.parameter_root,
+                asdict(registry_config),
+            ),
+            (
+                "node",
+                node_config.inputs,
+                node_config.tags,
+                node_config.parameter_root,
+                node_config.record(),
+            ),
+        ]:
             directory = j.path / name
-            child = Journal(directory) if directory.exists() else Journal(directory, c)
-            if child.data["config"] != asdict(c):
+            child = Journal(directory) if directory.exists() else Journal(directory, record)
+            if child.data["config"] != record:
                 raise LabError("child configuration differs from parent ownership")
             locks.enter_context(child.lock())
-            children.append(AWS(c, child))
+            children.append(AWS(inputs, child, tags=tags, parameter_root=parameter_root))
         registry = Provision(children[0])
         node = Cluster(children[1], config, registry)
         registry.aws.target()
@@ -100,7 +116,7 @@ def run(args):
                 verify_registry(registry)
                 j.phase("registry-verified")
                 node.up()
-                observe(node, "ready")
+                run_remote_check(node, "ready")
                 j.phase("k3s-ready")
             if args.action in ("verify", "cycle"):
                 verify(node)

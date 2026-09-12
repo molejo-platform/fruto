@@ -1,7 +1,7 @@
 """Safety boundaries exercised without cloud credentials or cloud mutations."""
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -58,16 +58,16 @@ def test_target_is_configurable(config):
 
 def test_existing_ledger_is_never_overwritten(tmp_path, config):
     directory = tmp_path / "run"
-    first = Journal(directory, config)
+    first = Journal(directory, asdict(config))
     first.data["parameters"].append("/pending-resource")
     first.save()
     with pytest.raises(FileExistsError):
-        Journal(directory, config)
+        Journal(directory, asdict(config))
     assert Journal(directory).data["parameters"] == ["/pending-resource"]
 
 
 def test_lock_excludes_concurrent_writer(tmp_path, config):
-    first = Journal(tmp_path / "run", config)
+    first = Journal(tmp_path / "run", asdict(config))
     second = Journal(first.path)
     with first.lock(), pytest.raises(LabError), second.lock():
         pass
@@ -96,9 +96,9 @@ def test_only_active_attached_internet_gateway_proves_public_route():
 
 
 def test_ownership_requires_both_tags(config):
-    assert owned(config.tags, config)
-    assert not owned({"LabRun": config.run_id}, config)
-    assert not owned({**config.tags, "LabRun": "someone-else"}, config)
+    assert owned(config.tags, config.tags)
+    assert not owned({"LabRun": config.run_id}, config.tags)
+    assert not owned({**config.tags, "LabRun": "someone-else"}, config.tags)
 
 
 def test_sdk_payload_is_not_a_safe_diagnostic():
@@ -120,9 +120,9 @@ def test_pull_proves_manifest_and_blob_integrity(tmp_path):
 
 
 def test_cleanup_continues_when_compute_cleanup_fails(tmp_path, config):
-    journal = Journal(tmp_path / "run", config)
+    journal = Journal(tmp_path / "run", asdict(config))
     journal.data["parameters"] = ["/owned"]
-    aws = Mock(c=config, j=journal)
+    aws = Mock(c=config, j=journal, tags=config.tags, parameter_root=config.parameter_root)
     provision = Provision(aws)
     provision._destroy_compute = Mock(side_effect=LabError("compute blocked"))
     with pytest.raises(LabError, match="cleanup incomplete"):
@@ -133,19 +133,20 @@ def test_cleanup_continues_when_compute_cleanup_fails(tmp_path, config):
 
 
 def test_failed_observation_is_not_absence(tmp_path, config):
-    journal = Journal(tmp_path / "run", config)
-    aws = Mock(c=config, j=journal)
+    journal = Journal(tmp_path / "run", asdict(config))
+    aws = Mock(c=config, j=journal, tags=config.tags, parameter_root=config.parameter_root)
     aws.ec2.describe_volumes.side_effect = ClientError(
         {"Error": {"Code": "UnauthorizedOperation"}}, "DescribeVolumes"
     )
     with pytest.raises(ClientError):
-        Provision(aws)._wait_absent("volume", "vol-123")
+        Provision(aws).compute.wait_absent("volume", "vol-123")
 
 
 def test_intent_is_saved_before_parameter_write(tmp_path, config):
-    journal = Journal(tmp_path / "run", config)
+    journal = Journal(tmp_path / "run", asdict(config))
     aws = object.__new__(AWS)
     aws.c, aws.j = config, journal
+    aws.tags, aws.parameter_root = config.tags, config.parameter_root
 
     class NotFound(Exception):
         pass
@@ -181,10 +182,11 @@ def test_stack_owns_no_shared_network_or_credentials():
 
 
 def test_transport_probe_collision_never_deletes_foreign_object(tmp_path, config):
-    journal = Journal(tmp_path / "run", config)
+    journal = Journal(tmp_path / "run", asdict(config))
     journal.data.update(probe_key="registry-lab/run/probe", probe_nonce="our-nonce")
     aws = object.__new__(AWS)
     aws.c, aws.j = config, journal
+    aws.tags, aws.parameter_root = config.tags, config.parameter_root
     aws.s3 = Mock()
     aws.s3.head_object.return_value = {"Metadata": {"lab-nonce": "different-owner"}}
     with pytest.raises(LabError, match="ownership mismatch"):
@@ -193,11 +195,11 @@ def test_transport_probe_collision_never_deletes_foreign_object(tmp_path, config
 
 
 def test_cleanup_erases_interrupted_auth_scratch(tmp_path, config):
-    journal = Journal(tmp_path / "run", config)
+    journal = Journal(tmp_path / "run", asdict(config))
     scratch = journal.path / "registry-verify-interrupted"
     scratch.mkdir()
     (scratch / "auth.json").write_text("sensitive-auth-fixture")
-    aws = Mock(c=config, j=journal)
+    aws = Mock(c=config, j=journal, tags=config.tags, parameter_root=config.parameter_root)
     provision = Provision(aws)
     provision._destroy_compute = Mock()
     provision.down()
@@ -234,18 +236,18 @@ def test_subprocess_has_bounded_execution():
 def test_missing_state_imports_owned_resources_without_treating_read_errors_as_empty(
     tmp_path, config
 ):
-    journal = Journal(tmp_path / "run", config)
-    aws = Mock(c=config, j=journal)
-    aws.discover.side_effect = [
+    journal = Journal(tmp_path / "run", asdict(config))
+    aws = Mock(c=config, j=journal, tags=config.tags, parameter_root=config.parameter_root)
+    aws.discover_and_record.side_effect = [
         ([{"InstanceId": "i-owned", "State": {"Name": "running"}}], [{"GroupId": "sg-owned"}]),
         ([{"InstanceId": "i-owned", "State": {"Name": "terminated"}}], []),
     ]
     provision = Provision(aws)
     (provision.stack / ".terraform").mkdir(parents=True)
-    provision.tofu = Mock(return_value=("", 0))
-    provision._validate_state_ownership = Mock()
+    provision.compute.tofu = Mock(return_value=("", 0))
+    provision.compute.resources = Mock(return_value=[])
     provision._destroy_compute()
-    calls = [call.args for call in provision.tofu.call_args_list]
+    calls = [call.args for call in provision.compute.tofu.call_args_list]
     assert ("state", "list") not in calls
     assert ("import", "-input=false", "aws_security_group.registry", "sg-owned") in calls
     assert ("import", "-input=false", "aws_instance.registry", "i-owned") in calls

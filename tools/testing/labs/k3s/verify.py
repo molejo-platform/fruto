@@ -11,6 +11,8 @@ from tools.testing.labs.registry.local import ROOT, command, write_json
 from tools.testing.labs.registry.model import LabError
 from tools.testing.labs.registry.verify import fixture, remote, tunnel
 
+from .model import validate_remote_result
+
 
 def push_fixture(registry, marker):
     p, c = registry, registry.c
@@ -74,7 +76,7 @@ def push_fixture(registry, marker):
     return p.j.data["private_ip"] + ":5000/lab/k3s@" + digest
 
 
-def observe(p, action, *args, timeout=360):
+def run_remote_check(p, action, *args, timeout=360):
     output = remote(
         p,
         [shlex.join(["/usr/bin/python3", "/etc/rancher/k3s/observe.py", action, *args])],
@@ -84,8 +86,8 @@ def observe(p, action, *args, timeout=360):
         result = json.loads(output)
     except ValueError as exc:
         raise LabError("invalid acceptance response") from exc
-    if not isinstance(result, dict) or not result:
-        raise LabError("empty acceptance response")
+    expected_digest = args[0].rsplit("@", 1)[-1] if action == "exercise" else None
+    validate_remote_result(action, result, expected_digest)
     p.j.data.setdefault("observations", []).append({"action": action, "result": result})
     p.j.save()
     p.j.check("k3s-" + action)
@@ -93,15 +95,15 @@ def observe(p, action, *args, timeout=360):
 
 def verify(p):
     p.aws.target()
-    instances, groups = p.aws.discover()
+    instances, groups = p.aws.discover_and_record()
     if (
         len([i for i in instances if i["State"]["Name"] == "running"]) != 1
         or len(groups) != 1
         or groups[0]["IpPermissions"]
-        or len(p.rules()) != 1
+        or len(p.read_owned_registry_rules()) != 1
     ):
         raise LabError("K3s must have no inbound access and exactly one owned registry rule")
-    observe(p, "ready")
+    run_remote_check(p, "ready")
     for step in ["initial", "registry-restart", "k3s-restart"]:
         if step == "registry-restart":
             remote(
@@ -113,15 +115,15 @@ def verify(p):
             )
         if step == "k3s-restart":
             remote(p, ["systemctl restart k3s", "systemctl is-active --quiet k3s"])
-            observe(p, "ready")
+            run_remote_check(p, "ready")
         marker = p.c.run_id + "-" + secrets.token_hex(4)
         image = push_fixture(p.registry, marker)
-        observe(p, "exercise", image, marker)
+        run_remote_check(p, "exercise", image, marker)
         p.j.data.setdefault("images", []).append({"stage": step, "reference": image})
         p.j.save()
     missing = p.j.data["registry_binding"]["endpoint"] + "/lab/missing:" + secrets.token_hex(8)
-    observe(p, "negative", missing, timeout=120)
-    observe(p, "resources")
+    run_remote_check(p, "negative", missing, timeout=120)
+    run_remote_check(p, "resources")
     p.ansible()
     if not p.j.data["ansible_idempotent"]:
         raise LabError("K3s Ansible reapply changed the host")

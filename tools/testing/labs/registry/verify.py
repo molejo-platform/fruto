@@ -160,7 +160,7 @@ def remote(p, commands, timeout=120):
 def verify(p):
     c, j = p.c, p.j
     p.aws.target()
-    instances, groups = p.aws.discover()
+    instances, groups = p.aws.discover_and_record()
     active = [i for i in instances if i["State"]["Name"] == "running"]
     if len(active) != 1 or len(groups) != 1 or groups[0]["IpPermissions"]:
         raise LabError("expected one running instance and one security group without ingress")

@@ -1,0 +1,25 @@
+{
+  "registry": {
+    "aws_profile": "example",
+    "aws_region": "eu-west-1",
+    "expected_account_id": "123456789012",
+    "vpc_id": "vpc-123",
+    "subnet_id": "subnet-123",
+    "instance_profile": "example",
+    "ami_id": "ami-123",
+    "ansible_bucket": "example",
+    "parameter_prefix": "/example",
+    "run_id": "lab-unit-test",
+    "registry_image": "registry@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "k3s_version": "v1.36.4+k3s1",
+  "k3s_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "installer_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "node_instance_profile": "node-profile",
+  "node_ami_id": "ami-456",
+  "node_instance_type": "t3.small",
+  "node_disk_gib": 16,
+  "pod_cidr": "10.42.0.0/16",
+  "service_cidr": "10.43.0.0/16",
+  "cycle_timeout": 3600
+}

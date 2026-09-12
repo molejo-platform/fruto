@@ -6,20 +6,26 @@ import shutil
 import sys
 
 from botocore.exceptions import ClientError
-from tools.testing.labs.registry.local import ROOT, command, write_json
+from tools.testing.labs.compute import Compute, cleanup
+from tools.testing.labs.registry.local import ROOT, command, environment, write_json
 from tools.testing.labs.registry.model import LabError, owned
-from tools.testing.labs.registry.provision import Provision
 
-from .model import validate_cidrs
+from .model import registry_binding, validate_cidrs, validate_registry_rule
 
 
-class Cluster(Provision):
+class Cluster:
     instance_address = "aws_instance.node"
     group_address = "aws_security_group.node"
 
     def __init__(self, aws, config, registry):
-        super().__init__(aws)
+        self.aws, self.c, self.j = aws, aws.c, aws.j
+        self.env = environment(self.c, self.j.path)
+        self.stack = self.j.path / "tofu"
+        self.compute = Compute(aws, self.env, self.stack, self.instance_address, self.group_address)
         self.config, self.registry = config, registry
+
+    def tofu(self, *args, allowed=(0,)):
+        return self.compute.tofu(*args, allowed=allowed)
 
     def preflight(self):
         self.aws.preflight()
@@ -42,24 +48,19 @@ class Cluster(Provision):
     def bind_registry(self):
         p = self.registry
         p.aws.target()
-        instances, groups = p.aws.discover()
-        active = [i for i in instances if i["State"]["Name"] == "running"]
-        if len(active) != 1 or len(groups) != 1 or not (p.j.path / "ca.crt").exists():
+        instances, groups = p.aws.discover_and_record()
+        ca = p.j.path / "ca.crt"
+        if not ca.exists():
             raise LabError("registry must be ready before binding K3s")
-        instance = active[0]
-        if instance["VpcId"] != self.c.vpc_id or groups[0]["VpcId"] != self.c.vpc_id:
-            raise LabError("registry and K3s must share the selected VPC")
-        binding = {
-            "version": 1,
-            "run_id": p.c.run_id,
-            "sg_id": groups[0]["GroupId"],
-            "endpoint": instance["PrivateIpAddress"] + ":5000",
-            "parameter_root": p.c.parameter_root,
-            "ca_sha256": hashlib.sha256((p.j.path / "ca.crt").read_bytes()).hexdigest(),
-        }
-        previous = self.j.data.get("registry_binding")
-        if previous and previous != binding:
-            raise LabError("registry incarnation changed; create a new lab")
+        binding = registry_binding(
+            instances,
+            groups,
+            hashlib.sha256(ca.read_bytes()).hexdigest(),
+            self.c.vpc_id,
+            p.c.run_id,
+            p.c.parameter_root,
+            self.j.data.get("registry_binding"),
+        )
         self.j.data["registry_binding"] = binding
         self.j.save()
         return binding
@@ -92,7 +93,7 @@ class Cluster(Provision):
         self.preflight()
         self.bind_registry()
         self.prepare()
-        instances, groups = self.aws.discover()
+        instances, groups = self.aws.discover_and_record()
         if instances or groups:
             raise LabError("K3s run already exists; recover with down")
         self.tofu("plan", "-input=false", "-out=apply.plan")
@@ -100,7 +101,7 @@ class Cluster(Provision):
         try:
             self.tofu("apply", "-input=false", "apply.plan")
         finally:
-            self.aws.discover()
+            self.aws.discover_and_record()
         self.aws.wait_ssm(self.j.data["instance_ids"][0])
         self.ansible()
         self.j.phase("k3s-ready")
@@ -155,9 +156,9 @@ class Cluster(Provision):
         self.j.save()
         return output
 
-    def rules(self):
+    def read_owned_registry_rules(self):
         pages = self.aws.ec2.get_paginator("describe_security_group_rules").paginate(
-            Filters=[{"Name": f"tag:{k}", "Values": [v]} for k, v in self.c.tags.items()]
+            Filters=[{"Name": f"tag:{k}", "Values": [v]} for k, v in self.aws.tags.items()]
         )
         rules = [r for page in pages for r in page["SecurityGroupRules"]]
         if len(rules) > 1:
@@ -167,21 +168,12 @@ class Cluster(Provision):
         return rules
 
     def validate_rule(self, rule):
-        if not (
-            owned({t["Key"]: t["Value"] for t in rule.get("Tags", [])}, self.c)
-            and rule["GroupId"] == self.j.data["registry_binding"]["sg_id"]
-            and not rule["IsEgress"]
-            and rule["IpProtocol"] == "tcp"
-            and rule.get("FromPort") == 5000
-            and rule.get("ToPort") == 5000
-            and rule.get("ReferencedGroupInfo", {}).get("GroupId") in self.j.data["sg_ids"]
-            and not rule.get("CidrIpv4")
-            and not rule.get("CidrIpv6")
-        ):
-            raise LabError("registry ingress rule ownership or boundaries changed")
+        validate_registry_rule(
+            rule, self.aws.tags, self.j.data["registry_binding"]["sg_id"], self.j.data["sg_ids"]
+        )
 
-    def _recover_extra_state(self, state):
-        rules = self.rules()
+    def _recover_registry_ingress(self, state):
+        rules = self.read_owned_registry_rules()
         if rules and "aws_vpc_security_group_ingress_rule.registry_pull" not in state:
             self.tofu(
                 "import",
@@ -191,12 +183,12 @@ class Cluster(Provision):
             )
             self.j.check("recovered-registry-ingress-state")
 
-    def _validate_extra_resource(self, resource):
+    def _validate_ingress_resource(self, resource):
         if resource["address"] != "aws_vpc_security_group_ingress_rule.registry_pull":
             return False
         values = resource["values"]
         if not (
-            owned(values.get("tags", {}), self.c)
+            owned(values.get("tags", {}), self.aws.tags)
             and values["security_group_id"] == self.j.data["registry_binding"]["sg_id"]
             and values["referenced_security_group_id"] in self.j.data["sg_ids"]
         ):
@@ -214,9 +206,22 @@ class Cluster(Provision):
         return True
 
     def down(self):
-        super().down()
-        if self.rules():
+        cleanup(self.aws, self.j, self._destroy_compute)
+        if self.read_owned_registry_rules():
             self.j.data["cleanup"] = "failed"
             self.j.save()
             raise LabError("owned registry ingress remains")
         self.j.check("registry-ingress-removed")
+
+    def _destroy_compute(self):
+        state = self.compute.recover(self.prepare)
+        if state is not None:
+            self._recover_registry_ingress(state)
+            for resource in self.compute.resources():
+                if resource["type"] not in ("aws_instance", "aws_security_group"):
+                    if self._validate_ingress_resource(resource):
+                        continue
+                    raise LabError("unexpected resource in local state")
+                self.compute.validate_resource(resource)
+            self.compute.destroy()
+        self.compute.wait_removed()

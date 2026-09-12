@@ -10,7 +10,6 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -41,7 +40,7 @@ class Journal:
             self.data = {
                 "version": 1,
                 "started_at": datetime.now(UTC).isoformat(),
-                "config": asdict(config),
+                "config": config,
                 "phase": "new",
                 "checks": [],
                 "parameters": [],

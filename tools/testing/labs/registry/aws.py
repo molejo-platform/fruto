@@ -11,8 +11,9 @@ from .model import LabError, owned, public_route
 
 
 class AWS:
-    def __init__(self, config, journal):
+    def __init__(self, config, journal, *, tags, parameter_root):
         self.c, self.j = config, journal
+        self.tags, self.parameter_root = tags, parameter_root
         session = boto3.Session(profile_name=config.aws_profile, region_name=config.aws_region)
         sdk = SDKConfig(
             connect_timeout=10, read_timeout=30, retries={"max_attempts": 3, "mode": "standard"}
@@ -40,7 +41,7 @@ class AWS:
             Value=value,
             Overwrite=False,
             Tier="Standard",
-            Tags=[{"Key": k, "Value": v} for k, v in self.c.tags.items()],
+            Tags=[{"Key": k, "Value": v} for k, v in self.tags.items()],
         )
 
     def delete_parameter(self, name):
@@ -54,7 +55,7 @@ class AWS:
         if not actual:
             self._require_parameter_absent(name)
             return
-        if not owned(actual, self.c):
+        if not owned(actual, self.tags):
             raise LabError("parameter ownership mismatch; refusing deletion")
         self.ssm.delete_parameter(Name=name)
         self._require_parameter_absent(name)
@@ -148,7 +149,7 @@ class AWS:
         ):
             raise LabError("instance role EC2 trust cannot be proven compatible")
         resources = [
-            f"arn:aws:ssm:{c.aws_region}:{c.expected_account_id}:parameter{c.parameter_root}/{leaf}"
+            f"arn:aws:ssm:{c.aws_region}:{c.expected_account_id}:parameter{self.parameter_root}/{leaf}"
             for leaf in ("username", "password")
         ]
         checks = [
@@ -222,7 +223,7 @@ class AWS:
         self.j.data["probe_key"] = key
         self.j.data["probe_nonce"] = secrets.token_hex(16)
         self.j.save()
-        name = self.c.parameter_root + "/preflight"
+        name = self.parameter_root + "/preflight"
         value = secrets.token_urlsafe(32)
         try:
             self.s3.put_object(
@@ -290,8 +291,8 @@ class AWS:
             ):
                 raise LabError("transport objects remain")
 
-    def discover(self):
-        filters = [{"Name": f"tag:{k}", "Values": [v]} for k, v in self.c.tags.items()]
+    def discover_and_record(self):
+        filters = [{"Name": f"tag:{k}", "Values": [v]} for k, v in self.tags.items()]
         pages = self.ec2.get_paginator("describe_instances").paginate(Filters=filters)
         instances = [i for p in pages for r in p["Reservations"] for i in r["Instances"]]
         for i in instances:

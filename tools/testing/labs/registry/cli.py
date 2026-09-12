@@ -6,7 +6,7 @@ import os
 import shutil
 import signal
 import sys
-from dataclasses import MISSING, fields
+from dataclasses import MISSING, asdict, fields
 from importlib.metadata import version
 from pathlib import Path
 
@@ -59,10 +59,10 @@ def run(args):
             raise LabError("configuration contains unknown fields")
         c = Config(**values)
         c.validate()
-        j = Journal(args.run_dir, c)
+        j = Journal(args.run_dir, asdict(c))
     c.validate()
     with j.lock():
-        aws = AWS(c, j)
+        aws = AWS(c, j, tags=c.tags, parameter_root=c.parameter_root)
         aws.target()
         p = Provision(aws)
         if args.action == "down":

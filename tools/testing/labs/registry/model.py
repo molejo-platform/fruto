@@ -65,8 +65,8 @@ class Config:
         return {"ManagedBy": "molejo-registry-lab", "LabRun": self.run_id}
 
 
-def owned(tags, config):
-    return all(tags.get(k) == v for k, v in config.tags.items())
+def owned(tags, expected_tags):
+    return all(tags.get(k) == v for k, v in expected_tags.items())
 
 
 def public_route(routes, gateways):
@@ -76,3 +76,10 @@ def public_route(routes, gateways):
         and r.get("GatewayId") in gateways
         for r in routes
     )
+
+
+def recovery_candidates(instances, groups):
+    active = [i for i in instances if i["State"]["Name"] != "terminated"]
+    if len(active) > 1 or len(groups) > 1:
+        raise LabError("ambiguous ownership: multiple instances/security groups")
+    return active, groups
