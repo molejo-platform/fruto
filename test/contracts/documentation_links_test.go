@@ -209,7 +209,7 @@ func walkAuthoredFiles(t *testing.T, visit func(path string)) {
 
 func skippedDocumentationDirectory(name string) bool {
 	switch name {
-	case ".git", ".pnpm-store", ".release-dist", "dist", "node_modules", "test-results":
+	case ".git", ".local", ".pnpm-store", ".release-dist", "dist", "node_modules", "test-results":
 		return true
 	default:
 		return false
