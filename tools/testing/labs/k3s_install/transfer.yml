@@ -1,0 +1,19 @@
+---
+- name: Transfer only nonsecret installation artifacts through owned instance prefixes
+  hosts: node
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Create private installation directory
+      ansible.builtin.file:
+        path: /var/lib/molejo-install-lab
+        state: directory
+        mode: '0700'
+
+    - name: Transfer prepared installation files
+      ansible.builtin.copy:
+        src: '{{ item.source }}'
+        dest: '/var/lib/molejo-install-lab/{{ item.name }}'
+        mode: '{{ item.mode }}'
+      loop: '{{ install_files }}'
+      no_log: true

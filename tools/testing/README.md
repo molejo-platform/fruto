@@ -138,3 +138,7 @@ The [Molejo-owned disposable stacks](labs/README.md) provision Registry and K3s
 using OpenTofu and Ansible. Their shell entry points are `registry-lab.sh` and
 `k3s-lab.sh`. They require no Foundation checkout. Run `just lab-check` for
 offline validation; AWS cycles are separately authorized and include teardown.
+
+[`molejo-k3s-install.sh`](labs/k3s_install/README.md) composes that lab with a clean
+local build and native runtime/Control Plane installation. It owns a private
+installation record and cleanup recovery, and does not run application conformance.

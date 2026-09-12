@@ -24,7 +24,7 @@ def test_isolated_checkout_entrypoints_and_assets(tmp_path):
         "PATH": str(Path(sys.executable).parent) + ":" + os.environ["PATH"],
         "UV_PROJECT_ENVIRONMENT": str(target / ".local/venvs/aws-lab"),
     }
-    for name in ("registry-lab.sh", "k3s-lab.sh"):
+    for name in ("registry-lab.sh", "k3s-lab.sh", "molejo-k3s-install.sh"):
         shutil.copy2(source / name, destination / name)
         missing = subprocess.run(
             [str(destination / name), "--help"],
@@ -60,7 +60,7 @@ def test_isolated_checkout_entrypoints_and_assets(tmp_path):
         check=True,
         timeout=60,
     )
-    for name in ("registry-lab.sh", "k3s-lab.sh"):
+    for name in ("registry-lab.sh", "k3s-lab.sh", "molejo-k3s-install.sh"):
         result = subprocess.run(
             [str(destination / name), "--help"],
             cwd=tmp_path,

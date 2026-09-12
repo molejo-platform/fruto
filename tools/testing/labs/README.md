@@ -9,10 +9,13 @@ reverse-order teardown. No sibling repository is a runtime dependency.
   Parameter Store credentials, authenticated push/pull and destruction.
 - [K3s lab](k3s/README.md): registry first, then one EC2 K3s server, cold image
   pulls, runnable workloads, restart recovery and ordered destruction.
+- [Molejo installation](k3s_install/README.md): compose the K3s lab with a local
+  Linux/amd64 build, native runtime/Control Plane installation and cleanup recovery.
 
-These checks establish infrastructure readiness. Molejo product journeys belong
-in `tools/internal/conformance`. Installing Molejo and invoking those profiles
-on this target is a subsequent integration, not implemented by these labs.
+Registry and K3s checks establish infrastructure readiness; the installation
+composition additionally verifies the native Molejo installer on that substrate.
+Molejo product journeys belong in `tools/internal/conformance`; invoking those
+profiles on this target remains a subsequent integration.
 Foundation remains responsible for its reference installation artifacts.
 
 ## Local development
