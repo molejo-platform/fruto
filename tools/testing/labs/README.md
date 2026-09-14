@@ -11,6 +11,8 @@ reverse-order teardown. No sibling repository is a runtime dependency.
   pulls, runnable workloads, restart recovery and ordered destruction.
 - [Molejo installation](k3s_install/README.md): compose the K3s lab with a local
   Linux/amd64 build, native runtime/Control Plane installation and cleanup recovery.
+- [AWS Fargate + K3s composition](aws_fargate_k3s/README.md): reserve an environment
+  identity, persist its remote records and prove an isolated providerless state.
 
 Registry and K3s checks establish infrastructure readiness; the installation
 composition additionally verifies the native Molejo installer on that substrate.

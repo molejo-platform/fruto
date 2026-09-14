@@ -1,0 +1,43 @@
+"""Pure contracts for the aws-fargate-k3s test environment composition."""
+
+from .model import (
+    COMPOSITION,
+    ArtifactRef,
+    ClusterOutput,
+    CompositionConfig,
+    ContractError,
+    ControlPlaneOutput,
+    DatabaseOutput,
+    EnvironmentIdentity,
+    EnvironmentLocator,
+    EnvironmentOperationError,
+    EnvironmentRecord,
+    OperationRecord,
+    RegistryOutput,
+    ResolvedComposition,
+    SecretRef,
+    ValidationIssue,
+    decode_json,
+    resolve,
+)
+
+__all__ = [
+    "COMPOSITION",
+    "ArtifactRef",
+    "ClusterOutput",
+    "CompositionConfig",
+    "ContractError",
+    "ControlPlaneOutput",
+    "DatabaseOutput",
+    "EnvironmentIdentity",
+    "EnvironmentLocator",
+    "EnvironmentOperationError",
+    "EnvironmentRecord",
+    "OperationRecord",
+    "RegistryOutput",
+    "ResolvedComposition",
+    "SecretRef",
+    "ValidationIssue",
+    "decode_json",
+    "resolve",
+]

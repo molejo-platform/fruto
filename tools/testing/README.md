@@ -5,10 +5,16 @@ the compiled [conformance runner](../cmd/molejo-conformance/README.md). Each too
 has a distinct mutation boundary. Select the narrowest tool that proves the
 required behavior.
 
+Read the [concepts, naming proposal, and inventory](CONCEPTS.md) for the
+distinction between a test environment, a suite, a versioned profile, and an
+execution. That document separates current tools from proposed compositions;
+the commands and mutation boundaries below remain the operational reference.
+
 ## Harness matrix
 
 | Entry point | Target | Mutation boundary | Evidence or result |
 | --- | --- | --- | --- |
+| `aws-fargate-k3s-lab.sh` | Shared Foundation S3/DynamoDB | Reserves one environment identity, writes its records/state and closes only the implemented `environment` stage. | Locator, operation records and providerless state proof. |
 | `molejo-conformance.sh kind` | New local Kind cluster | Creates and destroys its own cluster, Registry, images, installation, and fixtures. Never uses the current context. | Harness JSON/JUnit, profile JSON/JUnit, and sanitized failure diagnostics. |
 | `molejo-conformance.sh installation` | Named existing context | Read-only verification of the current Control Plane, Agent pairing, and `molejoctl platform doctor`. | Console verdict. |
 | `molejo-conformance.sh metrics-current` | Named existing context | Read-only Metrics API request. | Console verdict. |

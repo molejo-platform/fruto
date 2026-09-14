@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "composition": "aws-fargate-k3s",
+  "environment": {
+    "owner": "developer@example.invalid",
+    "expires_at": "2026-09-21T18:00:00Z"
+  },
+  "aws": {
+    "account_id": "111122223333",
+    "region": "us-east-1"
+  },
+  "backend": {
+    "records_bucket": "molejo-lab-state-example",
+    "records_region": "us-east-1",
+    "lock_table": "molejo-lab-locks-example",
+    "state_prefix": "state/"
+  },
+  "evidence_retention_days": 7,
+  "registry": {
+    "type": "ecr"
+  },
+  "artifacts": {
+    "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "image_platform": "linux/arm64"
+  },
+  "network": {
+    "vpc_id": "vpc-0123456789abcdef0",
+    "public_subnets": [
+      {
+        "subnet_id": "subnet-0123456789abcdef0",
+        "availability_zone": "us-east-1a"
+      },
+      {
+        "subnet_id": "subnet-0fedcba9876543210",
+        "availability_zone": "us-east-1b"
+      }
+    ]
+  },
+  "database": {
+    "postgres_version": "16.4",
+    "instance_class": "db.t4g.micro",
+    "storage_gib": 20,
+    "multi_az": false
+  },
+  "domain": {
+    "type": "public_aws",
+    "base_domain": "lab.example.invalid",
+    "hosted_zone_id": "Z0123456789EXAMPLE",
+    "certificate_arn": "arn:aws:acm:us-east-1:111122223333:certificate/00000000-0000-4000-8000-000000000000"
+  },
+  "control_plane_host": {
+    "type": "ecs_fargate",
+    "architecture": "arm64",
+    "cpu": 512,
+    "memory_mib": 1024,
+    "log_retention_days": 7
+  },
+  "control_plane": {
+    "replicas": 1
+  },
+  "cluster": {
+    "type": "ec2_k3s",
+    "ami_id": "ami-0123456789abcdef0",
+    "architecture": "arm64",
+    "instance_type": "t4g.small",
+    "root_disk_gib": 20,
+    "k3s_version": "v1.33.4+k3s1",
+    "credential_provider_version": "v1.33.0"
+  }
+}
