@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"embed"
 	"errors"
@@ -17,7 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 
@@ -59,7 +60,23 @@ type migration struct {
 }
 
 func New(ctx context.Context, dsn string) (*Store, error) {
-	pool, err := pgxpool.New(ctx, dsn)
+	return newStore(ctx, dsn, nil)
+}
+
+// NewWithRootCAs opens a PostgreSQL store with explicit TLS trust roots.
+func NewWithRootCAs(ctx context.Context, dsn string, roots *x509.CertPool) (*Store, error) {
+	if roots == nil {
+		return nil, errors.New("database TLS root CAs are required")
+	}
+	return newStore(ctx, dsn, roots)
+}
+
+func newStore(ctx context.Context, dsn string, roots *x509.CertPool) (*Store, error) {
+	config, err := poolConfig(dsn, roots)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
 		return nil, err
 	}
@@ -68,6 +85,20 @@ func New(ctx context.Context, dsn string) (*Store, error) {
 		return nil, err
 	}
 	return &Store{Pool: pool, queries: storesqlc.New(pool), publication: NewPublicationPolicy("molejo.dev", "", false, 0, 0)}, nil
+}
+
+func poolConfig(dsn string, roots *x509.CertPool) (*pgxpool.Config, error) {
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if roots != nil {
+		if config.ConnConfig.TLSConfig == nil {
+			return nil, errors.New("database TLS is required when explicit root CAs are configured")
+		}
+		config.ConnConfig.TLSConfig.RootCAs = roots
+	}
+	return config, nil
 }
 
 // SetPublicationPolicy configures the product policy used by transactional publication operations.
@@ -135,10 +166,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	db, err := sql.Open("pgx", s.Pool.Config().ConnString())
-	if err != nil {
-		return err
-	}
+	db := stdlib.OpenDB(*s.Pool.Config().ConnConfig)
 	defer db.Close()
 	if err = db.PingContext(ctx); err != nil {
 		return err

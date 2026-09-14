@@ -1,6 +1,7 @@
 package application
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -9,6 +10,17 @@ import (
 	"testing"
 	"time"
 )
+
+func TestOpenStoreRejectsInvalidDatabaseCAPEM(t *testing.T) {
+	t.Setenv("MOLEJO_DATABASE_CA_PEM", "not-a-certificate")
+	_, err := openStore(
+		context.Background(),
+		"postgres://molejo:molejo@database.example:5432/molejo?sslmode=verify-full",
+	)
+	if err == nil || !strings.Contains(err.Error(), "contains no certificates") {
+		t.Fatalf("error = %v", err)
+	}
+}
 
 func TestReadAgentTLSMaterialSupportsFileOrInjectedPEM(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ca.pem")

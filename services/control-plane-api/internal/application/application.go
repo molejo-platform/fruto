@@ -67,7 +67,7 @@ func Run(version string, args []string) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	s, err := store.New(ctx, env("MOLEJO_DATABASE_URL", "postgres://molejo:molejo@127.0.0.1:5432/molejo"))
+	s, err := openStore(ctx, env("MOLEJO_DATABASE_URL", "postgres://molejo:molejo@127.0.0.1:5432/molejo"))
 	if err != nil {
 		return err
 	}
@@ -320,7 +320,7 @@ func runParameterWorker() error {
 	if databaseURL == "" {
 		return fmt.Errorf("MOLEJO_DATABASE_URL is required")
 	}
-	s, err := store.New(ctx, databaseURL)
+	s, err := openStore(ctx, databaseURL)
 	if err != nil {
 		return err
 	}
@@ -356,7 +356,7 @@ func runDeliveryWorker() error {
 	if databaseURL == "" {
 		return fmt.Errorf("MOLEJO_DATABASE_URL is required")
 	}
-	s, err := store.New(ctx, databaseURL)
+	s, err := openStore(ctx, databaseURL)
 	if err != nil {
 		return err
 	}
@@ -434,7 +434,7 @@ func runBuildWorker() error {
 	if databaseURL == "" {
 		return fmt.Errorf("MOLEJO_DATABASE_URL is required")
 	}
-	s, err := store.New(ctx, databaseURL)
+	s, err := openStore(ctx, databaseURL)
 	if err != nil {
 		return err
 	}
@@ -637,12 +637,30 @@ func configureStorageProfile(ctx context.Context, storage *store.Store) error {
 
 func withStore(fn func(*store.Store) error) error {
 	ctx := context.Background()
-	s, err := store.New(ctx, env("MOLEJO_DATABASE_URL", "postgres://molejo:molejo@127.0.0.1:5432/molejo"))
+	s, err := openStore(ctx, env("MOLEJO_DATABASE_URL", "postgres://molejo:molejo@127.0.0.1:5432/molejo"))
 	if err != nil {
 		return err
 	}
 	defer s.Close()
 	return fn(s)
+}
+
+func openStore(ctx context.Context, databaseURL string) (*store.Store, error) {
+	databaseCAPEM := strings.TrimSpace(os.Getenv("MOLEJO_DATABASE_CA_PEM"))
+	if databaseCAPEM == "" {
+		return store.New(ctx, databaseURL)
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("load system database trust roots: %w", err)
+	}
+	if roots == nil {
+		roots = x509.NewCertPool()
+	}
+	if !roots.AppendCertsFromPEM([]byte(databaseCAPEM)) {
+		return nil, fmt.Errorf("MOLEJO_DATABASE_CA_PEM contains no certificates")
+	}
+	return store.NewWithRootCAs(ctx, databaseURL, roots)
 }
 
 func hashPassword() error {

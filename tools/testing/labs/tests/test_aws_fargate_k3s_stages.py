@@ -1,5 +1,6 @@
 import gzip
 import io
+import os
 import tarfile
 from types import SimpleNamespace
 
@@ -89,3 +90,20 @@ def test_database_probe_rejects_a_journal_for_another_environment():
 
     with pytest.raises(EnvironmentOperationError, match="journal is invalid"):
         actions._read_probe_journal(record)
+
+
+def test_private_docker_config_links_only_the_buildx_binary(tmp_path, monkeypatch):
+    source_config = tmp_path / "source"
+    source = source_config / "cli-plugins/docker-buildx"
+    source.parent.mkdir(parents=True)
+    source.write_text("plugin")
+    destination = tmp_path / "private"
+    destination.mkdir()
+    monkeypatch.setenv("DOCKER_CONFIG", os.fspath(source_config))
+
+    AwsStageActions._link_buildx_plugin(destination)
+
+    link = destination / "cli-plugins/docker-buildx"
+    assert link.is_symlink()
+    assert link.resolve() == source.resolve()
+    assert not (destination / "config.json").exists()

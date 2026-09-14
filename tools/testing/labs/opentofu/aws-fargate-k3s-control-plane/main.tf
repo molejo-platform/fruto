@@ -26,6 +26,10 @@ variable "log_group" { type = string }
 variable "target_group_arn" { type = string }
 variable "task_security_group_id" { type = string }
 variable "database_secret_name" { type = string }
+variable "database_ca_pem" {
+  type      = string
+  sensitive = true
+}
 variable "control_plane_image" { type = string }
 variable "console_image" { type = string }
 variable "hostname" { type = string }
@@ -52,6 +56,7 @@ locals {
     { name = "MOLEJO_ALLOWED_REGISTRIES", value = local.registry_host },
     { name = "MOLEJO_TRUSTED_PROXY_CIDRS", value = var.vpc_cidr },
     { name = "MOLEJO_COOKIE_SECURE", value = "true" },
+    { name = "MOLEJO_DATABASE_CA_PEM", value = var.database_ca_pem },
   ]
   control_plane_container = {
     name      = "control-plane-api"
@@ -59,7 +64,7 @@ locals {
     essential = true
     command   = ["serve"]
     portMappings = [
-      { name = "http", containerPort = 8081, hostPort = 8081, protocol = "tcp" },
+      { name = "api-http", containerPort = 8081, hostPort = 8081, protocol = "tcp" },
       { name = "agent-grpc", containerPort = 8443, hostPort = 8443, protocol = "tcp" },
     ]
     environment = local.control_plane_environment
@@ -93,7 +98,7 @@ resource "aws_ecs_task_definition" "control_plane" {
       image     = var.console_image
       essential = true
       portMappings = [{
-        name          = "http"
+        name          = "console-http"
         containerPort = 8080
         hostPort      = 8080
         protocol      = "tcp"

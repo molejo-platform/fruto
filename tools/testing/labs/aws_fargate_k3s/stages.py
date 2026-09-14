@@ -45,6 +45,7 @@ from .model import (
 
 ROOT = Path(__file__).resolve().parents[4]
 RDS_CA_URL = "https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
+RDS_REGIONAL_CA_URL = "https://truststore.pki.rds.amazonaws.com/{region}/{region}-bundle.pem"
 IMAGE_SOURCES = {
     "platform_operator": "services/platform-operator/Dockerfile",
     "cluster_agent": "services/cluster-agent/Dockerfile",
@@ -148,6 +149,7 @@ class AwsStageActions:
                 "target_group_arn": host.target_group_arn,
                 "task_security_group_id": host.task_security_group_id,
                 "database_secret_name": database["secret_name"],
+                "database_ca_pem": self._ensure_regional_rds_ca(record),
                 "control_plane_image": delivery.images["control_plane_api"].reference,
                 "console_image": delivery.images["console_web"].reference,
                 "hostname": host.hostname,
@@ -315,9 +317,14 @@ class AwsStageActions:
             snapshots = self.rds.describe_db_snapshots(DBInstanceIdentifier=identifier)[
                 "DBSnapshots"
             ]
-            backups = self.rds.describe_db_instance_automated_backups(
-                DBInstanceIdentifier=identifier
-            )["DBInstanceAutomatedBackups"]
+            try:
+                backups = self.rds.describe_db_instance_automated_backups(
+                    DBInstanceIdentifier=identifier
+                )["DBInstanceAutomatedBackups"]
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "DBInstanceAutomatedBackupNotFound":
+                    raise
+                backups = []
             if snapshots or backups:
                 raise EnvironmentOperationError("database teardown left a snapshot or backup")
             self._require_role_absent(f"molejo-lab-{record.identity.environment_id}-db-probe")
@@ -719,6 +726,30 @@ class AwsStageActions:
             "sha256": hashlib.sha256(contents).hexdigest(),
         }
 
+    def _ensure_regional_rds_ca(self, record: EnvironmentRecord) -> str:
+        region = record.identity.region
+        key = (
+            f"tests/molejo/environments/{record.identity.environment_id}/"
+            f"artifacts/rds/{region}-bundle.pem"
+        )
+        bucket = record.resolved_config["backend"]["records_bucket"]
+        contents = self.store.get_bytes(bucket, key)
+        if contents is None:
+            try:
+                with urllib.request.urlopen(
+                    RDS_REGIONAL_CA_URL.format(region=region), timeout=30
+                ) as response:
+                    contents = response.read()
+            except OSError as exc:
+                raise EnvironmentOperationError("regional RDS CA download failed") from exc
+            self.store.put_bytes(bucket, key, contents, "application/x-pem-file")
+        if not contents or len(contents) > 8192 or contents.count(b"BEGIN CERTIFICATE") < 1:
+            raise EnvironmentOperationError("regional RDS CA bundle is invalid")
+        try:
+            return contents.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise EnvironmentOperationError("regional RDS CA bundle is invalid") from exc
+
     def _database_ca(
         self, stage_proofs: dict[str, dict[str, Any]], record: EnvironmentRecord
     ) -> dict[str, str]:
@@ -843,6 +874,7 @@ class AwsStageActions:
         username, password = base64.b64decode(token["authorizationToken"]).decode().split(":", 1)
         docker_config = Path(tempfile.mkdtemp(prefix="molejo-docker-"))
         docker_config.chmod(0o700)
+        self._link_buildx_plugin(docker_config)
         env = {**os.environ, "DOCKER_CONFIG": str(docker_config)}
         try:
             self._run(
@@ -897,6 +929,22 @@ class AwsStageActions:
             return result
         finally:
             shutil.rmtree(docker_config, ignore_errors=True)
+
+    @staticmethod
+    def _link_buildx_plugin(docker_config: Path) -> None:
+        configured = Path(os.environ.get("DOCKER_CONFIG", Path.home() / ".docker"))
+        candidates = (
+            configured / "cli-plugins/docker-buildx",
+            Path("/Applications/Docker.app/Contents/Resources/cli-plugins/docker-buildx"),
+            Path("/usr/local/libexec/docker/cli-plugins/docker-buildx"),
+            Path("/usr/libexec/docker/cli-plugins/docker-buildx"),
+        )
+        source = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if source is None:
+            raise EnvironmentOperationError("Docker Buildx plugin path is unavailable")
+        destination = docker_config / "cli-plugins/docker-buildx"
+        destination.parent.mkdir(mode=0o700)
+        destination.symlink_to(source.resolve())
 
     def _image_digest(self, repository: str, revision: str) -> str | None:
         try:
