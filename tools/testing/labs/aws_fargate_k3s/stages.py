@@ -1,14 +1,16 @@
-"""Stage-specific M3-M5 preparation and acceptance effects."""
+"""Stage-specific M3-M9 preparation and acceptance effects."""
 
 from __future__ import annotations
 
 import base64
 import gzip
 import hashlib
+import http.cookiejar
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -16,6 +18,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +32,7 @@ from botocore.exceptions import ClientError
 from .model import (
     COMPOSITION,
     ArtifactRef,
+    ClusterOutput,
     ControlPlaneHostOutput,
     DatabaseOutput,
     DeliveryRecord,
@@ -69,6 +73,7 @@ class AwsStageActions:
         self.logs = None
         self.rds = None
         self.route53 = None
+        self.service_discovery = None
         self.ssm = None
 
     def values(
@@ -123,6 +128,91 @@ class AwsStageActions:
                 "database_security_group_id": database["database_security_group_id"],
                 "database_secret_name": database["secret_name"],
             }
+        if stage == "control_plane":
+            database = self._database_infra(stage_proofs, record.identity)
+            host = ControlPlaneHostOutput.from_dict(
+                self._contract(stage_proofs, "control_plane_host"), record.identity
+            )
+            delivery = self._delivery(record)
+            vpc = self.ec2.describe_vpcs(VpcIds=[network["vpc_id"]])["Vpcs"][0]
+            control_plane = config["control_plane"]
+            host_config = config["control_plane_host"]
+            return {
+                **values,
+                "subnet_ids": [subnet["subnet_id"] for subnet in network["public_subnets"]],
+                "vpc_cidr": vpc["CidrBlock"],
+                "cluster_arn": host.cluster_arn,
+                "execution_role_arn": host.execution_role_arn,
+                "task_role_arn": host.task_role_arn,
+                "log_group": host.log_group,
+                "target_group_arn": host.target_group_arn,
+                "task_security_group_id": host.task_security_group_id,
+                "database_secret_name": database["secret_name"],
+                "control_plane_image": delivery.images["control_plane_api"].reference,
+                "console_image": delivery.images["console_web"].reference,
+                "hostname": host.hostname,
+                "architecture": host_config["architecture"],
+                "cpu": host_config["cpu"],
+                "memory_mib": host_config["memory_mib"],
+                "replicas": control_plane["replicas"],
+                "owner_hash_parameter_name": self._owner_hash_parameter(record),
+            }
+        if stage == "cluster":
+            cluster = config["cluster"]
+            try:
+                pull_policy_arn = stage_proofs["registry"]["outputs"]["pull_policy_arn"]
+            except (KeyError, TypeError) as exc:
+                raise EnvironmentOperationError("registry pull policy proof is missing") from exc
+            provider_key = self._credential_provider_key(record)
+            return {
+                **values,
+                "vpc_id": network["vpc_id"],
+                "subnet_id": network["public_subnets"][0]["subnet_id"],
+                "ami_id": cluster["ami_id"],
+                "instance_type": cluster["instance_type"],
+                "root_disk_gib": cluster["root_disk_gib"],
+                "registry_pull_policy_arn": pull_policy_arn,
+                "records_bucket": config["backend"]["records_bucket"],
+                "credential_provider_key": provider_key,
+            }
+        if stage == "runtime":
+            host = ControlPlaneHostOutput.from_dict(
+                self._contract(stage_proofs, "control_plane_host"), record.identity
+            )
+            cluster = stage_proofs.get("cluster", {}).get("outputs", {}).get("cluster", {})
+            if not isinstance(cluster, dict):
+                raise EnvironmentOperationError("cluster proof is missing")
+            delivery = self._delivery(record)
+            artifact_keys = [
+                self._artifact_key(record, delivery.artifacts[role])
+                for role in ("molejoctl", "molejo_cluster_chart")
+            ]
+            return {
+                **values,
+                "vpc_id": network["vpc_id"],
+                "task_security_group_id": host.task_security_group_id,
+                "cluster_security_group_id": cluster["security_group_id"],
+                "execution_role_name": host.execution_role_arn.rsplit("/", 1)[-1],
+                "node_role_name": cluster["role_name"],
+                "records_bucket": config["backend"]["records_bucket"],
+                "artifact_keys": artifact_keys,
+            }
+        if stage == "stateless_application":
+            cluster = stage_proofs.get("cluster", {}).get("outputs", {}).get("cluster", {})
+            if not isinstance(cluster, dict):
+                raise EnvironmentOperationError("cluster proof is missing")
+            domain = config["domain"]
+            return {
+                **values,
+                "vpc_id": network["vpc_id"],
+                "subnet_ids": [subnet["subnet_id"] for subnet in network["public_subnets"]],
+                "hosted_zone_id": domain["hosted_zone_id"],
+                "base_domain": domain["base_domain"],
+                "certificate_arn": domain["certificate_arn"],
+                "cluster_instance_id": cluster["instance_id"],
+                "cluster_security_group_id": cluster["security_group_id"],
+                "node_role_name": cluster["role_name"],
+            }
         raise EnvironmentOperationError("stage values are not supported")
 
     def verify(
@@ -147,6 +237,14 @@ class AwsStageActions:
                 proof["outputs"]["contract"], record.identity
             )
             return self._verify_host(record, contract, proof)
+        if stage == "control_plane":
+            return self._verify_control_plane(record, proof)
+        if stage == "cluster":
+            return self._verify_cluster(record, proof)
+        if stage == "runtime":
+            return self._verify_runtime(record, proof)
+        if stage == "stateless_application":
+            return self._verify_stateless_application(record, proof)
         raise EnvironmentOperationError("stage verification is not supported")
 
     def _select_region(self, region: str) -> None:
@@ -161,6 +259,9 @@ class AwsStageActions:
         self.logs = self.session.client("logs", region_name=region, config=self.config)
         self.rds = self.session.client("rds", region_name=region, config=self.config)
         self.route53 = self.session.client("route53", config=self.config)
+        self.service_discovery = self.session.client(
+            "servicediscovery", region_name=region, config=self.config
+        )
         self.ssm = self.session.client("ssm", region_name=region, config=self.config)
 
     def verify_destroyed(
@@ -255,6 +356,135 @@ class AwsStageActions:
                 "automated_backups_absent": True,
                 "probe_instances_terminated": terminated,
             }
+        if stage == "control_plane":
+            self._delete_task_definition_family(
+                f"molejo-{record.identity.environment_id}-control-plane-jobs"
+            )
+            self._delete_task_definition_family(
+                f"molejo-{record.identity.environment_id}-control-plane"
+            )
+            for name in (
+                self._owner_password_parameter(record),
+                self._owner_hash_parameter(record),
+            ):
+                try:
+                    self.ssm.delete_parameter(Name=name)
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "ParameterNotFound":
+                        raise
+                self._require_parameter_absent(name)
+            self._require_parameter_absent(
+                f"/molejo/labs/{record.identity.environment_id}/outputs/control-plane"
+            )
+            return {"service_absent": True, "bootstrap_secrets_absent": True}
+        if stage == "cluster":
+            if proof:
+                cluster = proof.get("outputs", {}).get("cluster", {})
+                instance_id = cluster.get("instance_id")
+                if instance_id:
+                    try:
+                        reservations = self.ec2.describe_instances(InstanceIds=[instance_id])[
+                            "Reservations"
+                        ]
+                    except ClientError as exc:
+                        if exc.response["Error"]["Code"] != "InvalidInstanceID.NotFound":
+                            raise
+                        reservations = []
+                    states = {
+                        instance["State"]["Name"]
+                        for reservation in reservations
+                        for instance in reservation["Instances"]
+                    }
+                    if states - {"terminated"}:
+                        raise EnvironmentOperationError("cluster teardown left its instance")
+                for group_id in (cluster.get("security_group_id"),):
+                    if group_id:
+                        self._require_security_group_absent(group_id)
+                volume_id = cluster.get("root_volume_id")
+                if volume_id:
+                    try:
+                        volumes = self.ec2.describe_volumes(VolumeIds=[volume_id])["Volumes"]
+                    except ClientError as exc:
+                        if exc.response["Error"]["Code"] != "InvalidVolume.NotFound":
+                            raise
+                        volumes = []
+                    if volumes:
+                        raise EnvironmentOperationError("cluster teardown left its root volume")
+                role_name = cluster.get("role_name")
+                if role_name:
+                    self._require_role_absent(role_name)
+                profile_name = cluster.get("instance_profile_name")
+                if profile_name:
+                    try:
+                        self.iam.get_instance_profile(InstanceProfileName=profile_name)
+                    except ClientError as exc:
+                        if exc.response["Error"]["Code"] != "NoSuchEntity":
+                            raise
+                    else:
+                        raise EnvironmentOperationError(
+                            "cluster teardown left its instance profile"
+                        )
+            self._require_parameter_absent(
+                f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
+            )
+            return {"instance_absent": True, "volume_absent": True, "role_absent": True}
+        if stage == "runtime":
+            if proof:
+                runtime = proof.get("outputs", {}).get("runtime", {})
+                for operation, resource_id in (
+                    (self.service_discovery.get_service, runtime.get("service_id")),
+                    (self.service_discovery.get_namespace, runtime.get("namespace_id")),
+                ):
+                    if not resource_id:
+                        continue
+                    try:
+                        operation(Id=resource_id)
+                    except ClientError as exc:
+                        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                            raise
+                    else:
+                        raise EnvironmentOperationError(
+                            "runtime teardown left a service-discovery resource"
+                        )
+            for name in self._agent_secret_parameters(record):
+                try:
+                    self.ssm.delete_parameter(Name=name)
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "ParameterNotFound":
+                        raise
+                self._require_parameter_absent(name)
+            return {"service_discovery_absent": True, "agent_secrets_absent": True}
+        if stage == "stateless_application":
+            repository = f"molejo-lab/{record.identity.environment_id}/testkit"
+            try:
+                self.ecr.describe_repositories(repositoryNames=[repository])
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "RepositoryNotFoundException":
+                    raise
+            else:
+                raise EnvironmentOperationError("stateless teardown left the Testkit repository")
+            if proof:
+                edge = proof.get("outputs", {}).get("edge", {})
+                if edge.get("load_balancer_arn"):
+                    self._require_load_balancer_absent(edge["load_balancer_arn"])
+                if edge.get("target_group_arn"):
+                    self._require_target_group_absent(edge["target_group_arn"])
+                if edge.get("alb_security_group"):
+                    self._require_security_group_absent(edge["alb_security_group"])
+            for hostname in (
+                f"testkit-{record.identity.environment_id}.",
+                f"pool-{record.identity.environment_id}.",
+            ):
+                fqdn = hostname + record.resolved_config["domain"]["base_domain"]
+                record_sets = self.route53.list_resource_record_sets(
+                    HostedZoneId=record.resolved_config["domain"]["hosted_zone_id"],
+                    StartRecordName=fqdn,
+                    StartRecordType="A",
+                    MaxItems="1",
+                )["ResourceRecordSets"]
+                if record_sets and record_sets[0]["Name"].rstrip(".") == fqdn:
+                    raise EnvironmentOperationError("stateless teardown left a DNS record")
+            return {"edge_absent": True, "testkit_repository_absent": True}
         if stage == "control_plane_host":
             hostname = f"cp-{record.identity.environment_id}.{record.resolved_config['domain']['base_domain']}"
             record_sets = self.route53.list_resource_record_sets(
@@ -292,6 +522,74 @@ class AwsStageActions:
                 "load_balancer_absent": True,
             }
         raise EnvironmentOperationError("stage teardown verification is not supported")
+
+    def before_destroy(
+        self, stage: str, record: EnvironmentRecord, proof: dict[str, Any] | None
+    ) -> None:
+        if stage == "stateless_application":
+            try:
+                cluster = ClusterOutput.from_dict(
+                    json.loads(
+                        self.ssm.get_parameter(
+                            Name=f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
+                        )["Parameter"]["Value"]
+                    ),
+                    record.identity,
+                )
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] == "ParameterNotFound":
+                    return
+                raise
+            command = self.ssm.send_command(
+                InstanceIds=[cluster.instance_id],
+                DocumentName="AWS-RunShellScript",
+                Parameters={
+                    "commands": [
+                        (
+                            "k3s kubectl -n kube-system delete helmchart traefik "
+                            "--ignore-not-found; k3s kubectl delete namespace "
+                            "publication-edge traefik --ignore-not-found --wait=true"
+                        )
+                    ]
+                },
+                TimeoutSeconds=600,
+            )["Command"]["CommandId"]
+            self._wait_command(command, cluster.instance_id)
+            return
+        if stage != "runtime":
+            return
+        control = self._control_plane_infra(record)
+        self.ecs.update_service(
+            cluster=control["cluster_arn"],
+            service=control["service_name"],
+            taskDefinition=control["task_definition_arn"],
+            serviceRegistries=[],
+            forceNewDeployment=True,
+        )
+        self.ecs.get_waiter("services_stable").wait(
+            cluster=control["cluster_arn"],
+            services=[control["service_name"]],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 120},
+        )
+        self._delete_task_definition_family(
+            f"molejo-{record.identity.environment_id}-control-plane-runtime"
+        )
+
+    def _delete_task_definition_family(self, family: str) -> None:
+        for status in ("ACTIVE", "INACTIVE"):
+            paginator = self.ecs.get_paginator("list_task_definitions")
+            arns = [
+                arn
+                for page in paginator.paginate(familyPrefix=family, status=status, sort="DESC")
+                for arn in page.get("taskDefinitionArns", [])
+                if arn.rsplit("/", 1)[-1].split(":", 1)[0] == family
+            ]
+            if status == "ACTIVE":
+                for arn in arns:
+                    self.ecs.deregister_task_definition(taskDefinition=arn)
+            elif arns:
+                for offset in range(0, len(arns), 10):
+                    self.ecs.delete_task_definitions(taskDefinitions=arns[offset : offset + 10])
 
     def _require_parameter_absent(self, name: str) -> None:
         try:
@@ -481,7 +779,7 @@ class AwsStageActions:
             raise EnvironmentOperationError("product sources differ from configured revision")
         self._run(["docker", "buildx", "version"], timeout=30)
         images = self._publish_images(registry, revision, platform)
-        packaged = self._publish_files(record, revision, platform)
+        packaged = self._publish_files(record, revision, platform, images)
         delivery = DeliveryRecord(
             1,
             "delivery",
@@ -498,6 +796,36 @@ class AwsStageActions:
     @staticmethod
     def _locator_delivery_key(record: EnvironmentRecord) -> str:
         return f"tests/molejo/environments/{record.identity.environment_id}/artifacts/delivery.json"
+
+    def _delivery(self, record: EnvironmentRecord) -> DeliveryRecord:
+        raw = self.store.get_json(
+            record.resolved_config["backend"]["records_bucket"],
+            self._locator_delivery_key(record),
+        )
+        if raw is None:
+            raise EnvironmentOperationError("delivery record is missing")
+        delivery = DeliveryRecord.from_dict(raw, record.identity)
+        self._require_delivery_config(record, delivery)
+        return delivery
+
+    @staticmethod
+    def _artifact_key(record: EnvironmentRecord, artifact: ArtifactRef) -> str:
+        prefix = f"s3://{record.resolved_config['backend']['records_bucket']}/"
+        if not artifact.uri.startswith(prefix):
+            raise EnvironmentOperationError("delivery artifact is outside records bucket")
+        return artifact.uri.removeprefix(prefix)
+
+    def _control_plane_infra(self, record: EnvironmentRecord) -> dict[str, Any]:
+        value = self.ssm.get_parameter(
+            Name=f"/molejo/labs/{record.identity.environment_id}/outputs/control-plane"
+        )["Parameter"]["Value"]
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise EnvironmentOperationError("control plane output is invalid") from exc
+        if not isinstance(parsed, dict):
+            raise EnvironmentOperationError("control plane output is invalid")
+        return parsed
 
     @staticmethod
     def _require_delivery_config(record: EnvironmentRecord, delivery: DeliveryRecord) -> None:
@@ -599,7 +927,11 @@ class AwsStageActions:
                 raise EnvironmentOperationError("recorded delivery artifact differs from S3")
 
     def _publish_files(
-        self, record: EnvironmentRecord, revision: str, platform: str
+        self,
+        record: EnvironmentRecord,
+        revision: str,
+        platform: str,
+        images: dict[str, ImageRef],
     ) -> dict[str, ArtifactRef]:
         bucket = record.resolved_config["backend"]["records_bucket"]
         prefix = f"tests/molejo/environments/{record.identity.environment_id}/artifacts/{revision}"
@@ -625,12 +957,32 @@ class AwsStageActions:
                 env=env,
                 timeout=1800,
             )
+            charts = Path(temporary) / "charts"
+            bundle_command = [
+                "go",
+                "-C",
+                "tools",
+                "run",
+                "./cmd/conformance-bundle",
+                "--output",
+                str(charts),
+                "--version",
+                f"0.0.0-lab.{revision[:12]}",
+            ]
+            for role in sorted(images):
+                bundle_command.extend(
+                    ["--image", f"{role.replace('_', '-')}={images[role].reference}"]
+                )
+            bundle_env = {**os.environ, "GOCACHE": str(ROOT / ".local/go-cache")}
+            self._run(bundle_command, env=bundle_env, timeout=1800)
+            cluster_chart = next(charts.glob("molejo-cluster-*.tgz"), None)
+            control_plane_chart = next(charts.glob("molejo-control-plane-*.tgz"), None)
+            if cluster_chart is None or control_plane_chart is None:
+                raise EnvironmentOperationError("conformance chart bundle is incomplete")
             payloads = {
                 "molejoctl": output.read_bytes(),
-                "molejo_cluster_chart": self._archive_chart("deploy/charts/molejo-cluster"),
-                "molejo_control_plane_chart": self._archive_chart(
-                    "deploy/charts/molejo-control-plane"
-                ),
+                "molejo_cluster_chart": cluster_chart.read_bytes(),
+                "molejo_control_plane_chart": control_plane_chart.read_bytes(),
             }
         filenames = {
             "molejoctl": f"molejoctl-linux-{architecture}",
@@ -665,6 +1017,1259 @@ class AwsStageActions:
                 with path.open("rb") as stream:
                     archive.addfile(info, stream)
         return buffer.getvalue()
+
+    @staticmethod
+    def _owner_password_parameter(record: EnvironmentRecord) -> str:
+        return f"/molejo/labs/{record.identity.environment_id}/secrets/owner-password"
+
+    @staticmethod
+    def _owner_hash_parameter(record: EnvironmentRecord) -> str:
+        return f"/molejo/labs/{record.identity.environment_id}/secrets/owner-password-hash"
+
+    @staticmethod
+    def _credential_provider_key(record: EnvironmentRecord) -> str:
+        return (
+            f"tests/molejo/environments/{record.identity.environment_id}/"
+            "artifacts/k3s/ecr-credential-provider"
+        )
+
+    def _ensure_owner_credentials(self, record: EnvironmentRecord) -> str:
+        password_name = self._owner_password_parameter(record)
+        hash_name = self._owner_hash_parameter(record)
+        try:
+            password = self.ssm.get_parameter(Name=password_name, WithDecryption=True)["Parameter"][
+                "Value"
+            ]
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ParameterNotFound":
+                raise
+            password = secrets.token_urlsafe(32)
+            self.ssm.put_parameter(
+                Name=password_name,
+                Description="Molejo lab owner password",
+                Type="SecureString",
+                Value=password,
+                Tags=[
+                    {"Key": "ManagedBy", "Value": "molejo-test-tools"},
+                    {"Key": "EnvironmentId", "Value": record.identity.environment_id},
+                ],
+            )
+        try:
+            self.ssm.get_parameter(Name=hash_name)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ParameterNotFound":
+                raise
+            env = {
+                **os.environ,
+                "GOCACHE": str(ROOT / ".local/go-cache"),
+            }
+            password_hash = self._run(
+                [
+                    "go",
+                    "run",
+                    "./services/control-plane-api/cmd/control-plane-api",
+                    "hash-password",
+                ],
+                env=env,
+                input_text=password,
+                timeout=300,
+            ).stdout.strip()
+            if not password_hash.startswith("$argon2id$"):
+                raise EnvironmentOperationError("owner password hash is invalid")
+            self.ssm.put_parameter(
+                Name=hash_name,
+                Description="Molejo lab owner password hash",
+                Type="SecureString",
+                Value=password_hash,
+                Tags=[
+                    {"Key": "ManagedBy", "Value": "molejo-test-tools"},
+                    {"Key": "EnvironmentId", "Value": record.identity.environment_id},
+                ],
+            )
+        return password
+
+    def _verify_control_plane(
+        self, record: EnvironmentRecord, proof: dict[str, Any]
+    ) -> dict[str, Any]:
+        details = proof.get("outputs", {}).get("control_plane", {})
+        required = {
+            "cluster_arn",
+            "service_name",
+            "task_definition_arn",
+            "hostname",
+            "workspace_id",
+            "owner_password_ref",
+            "owner_hash_ref",
+        }
+        if not isinstance(details, dict) or not required.issubset(details):
+            raise EnvironmentOperationError("control plane infrastructure output is incomplete")
+        password = self._ensure_owner_credentials(record)
+        job_definition = self._register_control_plane_job(record, details)
+        try:
+            self._run_control_plane_job(record, details, job_definition, "migrate")
+            self._run_control_plane_job(record, details, job_definition, "bootstrap")
+        finally:
+            self.ecs.deregister_task_definition(taskDefinition=job_definition)
+
+        self.ecs.update_service(
+            cluster=details["cluster_arn"],
+            service=details["service_name"],
+            desiredCount=record.resolved_config["control_plane"]["replicas"],
+        )
+        self.ecs.get_waiter("services_stable").wait(
+            cluster=details["cluster_arn"],
+            services=[details["service_name"]],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 120},
+        )
+        first_tasks = self.ecs.list_tasks(
+            cluster=details["cluster_arn"], serviceName=details["service_name"]
+        )["taskArns"]
+        if len(first_tasks) != 1:
+            raise EnvironmentOperationError("control plane service does not have exactly one task")
+        session = self._verify_control_plane_http(
+            details["hostname"], password, details["workspace_id"]
+        )
+
+        self.ecs.update_service(
+            cluster=details["cluster_arn"],
+            service=details["service_name"],
+            forceNewDeployment=True,
+        )
+        self.ecs.get_waiter("services_stable").wait(
+            cluster=details["cluster_arn"],
+            services=[details["service_name"]],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 120},
+        )
+        replacement_tasks = self.ecs.list_tasks(
+            cluster=details["cluster_arn"], serviceName=details["service_name"]
+        )["taskArns"]
+        if len(replacement_tasks) != 1 or replacement_tasks == first_tasks:
+            raise EnvironmentOperationError("control plane task replacement was not observed")
+        self._verify_control_plane_http(details["hostname"], password, details["workspace_id"])
+        return {
+            "stage": "control_plane",
+            "https_ready": True,
+            "unauthenticated_request_rejected": True,
+            "authenticated_identity": session["user"]["username"],
+            "workspace_id": details["workspace_id"],
+            "replicas": 1,
+            "migration_and_bootstrap_repeated": True,
+            "task_replacement_observed": True,
+            "data_preserved_after_replacement": True,
+            "workload_destination_ready": False,
+            "owner_password_ref": details["owner_password_ref"],
+        }
+
+    def _register_control_plane_job(
+        self, record: EnvironmentRecord, details: dict[str, Any]
+    ) -> str:
+        service_definition = self.ecs.describe_task_definition(
+            taskDefinition=details["task_definition_arn"]
+        )["taskDefinition"]
+        service_container = next(
+            item
+            for item in service_definition["containerDefinitions"]
+            if item["name"] == "control-plane-api"
+        )
+        container = {
+            "name": "control-plane-api",
+            "image": service_container["image"],
+            "essential": True,
+            "environment": [
+                *service_container.get("environment", []),
+                {"name": "MOLEJO_WORKSPACE_ID", "value": details["workspace_id"]},
+            ],
+            "secrets": [
+                *service_container.get("secrets", []),
+                {
+                    "name": "MOLEJO_OWNER_PASSWORD_HASH",
+                    "valueFrom": (
+                        f"arn:aws:ssm:{record.identity.region}:{record.identity.account_id}:"
+                        f"parameter{self._owner_hash_parameter(record)}"
+                    ),
+                },
+            ],
+            "logConfiguration": service_container["logConfiguration"],
+        }
+        response = self.ecs.register_task_definition(
+            family=f"molejo-{record.identity.environment_id}-control-plane-jobs",
+            taskRoleArn=service_definition["taskRoleArn"],
+            executionRoleArn=service_definition["executionRoleArn"],
+            networkMode="awsvpc",
+            containerDefinitions=[container],
+            requiresCompatibilities=["FARGATE"],
+            cpu=service_definition["cpu"],
+            memory=service_definition["memory"],
+            runtimePlatform=service_definition["runtimePlatform"],
+            tags=[
+                {"key": "ManagedBy", "value": "molejo-test-tools"},
+                {"key": "EnvironmentId", "value": record.identity.environment_id},
+            ],
+        )
+        return response["taskDefinition"]["taskDefinitionArn"]
+
+    def _run_control_plane_job(
+        self,
+        record: EnvironmentRecord,
+        details: dict[str, Any],
+        task_definition: str,
+        command: str,
+    ) -> None:
+        subnets = [
+            item["subnet_id"] for item in record.resolved_config["network"]["public_subnets"]
+        ]
+        host = ControlPlaneHostOutput.from_dict(
+            self._control_plane_host_contract(record),
+            record.identity,
+        )
+        response = self.ecs.run_task(
+            cluster=details["cluster_arn"],
+            taskDefinition=task_definition,
+            launchType="FARGATE",
+            networkConfiguration={
+                "awsvpcConfiguration": {
+                    "subnets": subnets,
+                    "securityGroups": [host.task_security_group_id],
+                    "assignPublicIp": "ENABLED",
+                }
+            },
+            overrides={"containerOverrides": [{"name": "control-plane-api", "command": [command]}]},
+            tags=[
+                {"key": "ManagedBy", "value": "molejo-test-tools"},
+                {"key": "EnvironmentId", "value": record.identity.environment_id},
+            ],
+        )
+        if response.get("failures") or len(response.get("tasks", [])) != 1:
+            raise EnvironmentOperationError(f"control plane {command} task did not start")
+        task_arn = response["tasks"][0]["taskArn"]
+        self.ecs.get_waiter("tasks_stopped").wait(
+            cluster=details["cluster_arn"],
+            tasks=[task_arn],
+            WaiterConfig={"Delay": 5, "MaxAttempts": 240},
+        )
+        task = self.ecs.describe_tasks(cluster=details["cluster_arn"], tasks=[task_arn])["tasks"][0]
+        container = task.get("containers", [{}])[0]
+        if container.get("exitCode") != 0:
+            raise EnvironmentOperationError(f"control plane {command} task failed")
+
+    def _control_plane_host_contract(self, record: EnvironmentRecord) -> dict[str, Any]:
+        value = self.ssm.get_parameter(
+            Name=f"/molejo/labs/{record.identity.environment_id}/outputs/control-plane-host"
+        )["Parameter"]["Value"]
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise EnvironmentOperationError("control plane host output is invalid") from exc
+
+    def _verify_control_plane_http(
+        self, hostname: str, password: str, workspace_id: str
+    ) -> dict[str, Any]:
+        origin = f"https://{hostname}"
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+        deadline = time.monotonic() + 600
+        last_error: BaseException | None = None
+        while time.monotonic() < deadline:
+            try:
+                with opener.open(origin + "/readyz", timeout=30) as response:
+                    if response.status != 200:
+                        raise EnvironmentOperationError("control plane console is not ready")
+                try:
+                    opener.open(origin + "/api/v1/workspaces", timeout=30)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 401:
+                        raise
+                else:
+                    raise EnvironmentOperationError("protected API accepted an anonymous request")
+                request = urllib.request.Request(
+                    origin + "/api/v1/session",
+                    data=json.dumps({"username": "owner", "password": password}).encode(),
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                    method="POST",
+                )
+                with opener.open(request, timeout=30) as response:
+                    session = json.load(response)
+                with opener.open(origin + "/api/v1/workspaces", timeout=30) as response:
+                    workspaces = json.load(response)["items"]
+                if workspace_id not in {item["id"] for item in workspaces}:
+                    raise EnvironmentOperationError("bootstrap workspace is not visible")
+                return session
+            except (OSError, KeyError, ValueError, urllib.error.HTTPError) as exc:
+                last_error = exc
+                time.sleep(5)
+        raise EnvironmentOperationError(
+            "control plane authenticated probe timed out"
+        ) from last_error
+
+    def _verify_cluster(self, record: EnvironmentRecord, proof: dict[str, Any]) -> dict[str, Any]:
+        cluster = proof.get("outputs", {}).get("cluster", {})
+        required = {
+            "instance_id",
+            "private_ip",
+            "security_group_id",
+            "role_name",
+            "instance_profile_name",
+            "root_volume_id",
+        }
+        if not isinstance(cluster, dict) or not required.issubset(cluster):
+            raise EnvironmentOperationError("cluster infrastructure output is incomplete")
+        instance = self.ec2.describe_instances(InstanceIds=[cluster["instance_id"]])[
+            "Reservations"
+        ][0]["Instances"][0]
+        if (
+            instance["State"]["Name"] != "running"
+            or instance.get("PublicIpAddress") is None
+            or instance["MetadataOptions"]["HttpTokens"] != "required"
+            or instance["MetadataOptions"]["HttpPutResponseHopLimit"] != 1
+        ):
+            raise EnvironmentOperationError("cluster instance differs from the isolated topology")
+        rules = self.ec2.describe_security_group_rules(
+            Filters=[{"Name": "group-id", "Values": [cluster["security_group_id"]]}]
+        )["SecurityGroupRules"]
+        if any(not rule["IsEgress"] for rule in rules):
+            raise EnvironmentOperationError("cluster security group exposes inbound traffic")
+
+        provider = self._publish_credential_provider(record)
+        installer = self._publish_k3s_installer(record)
+        self._wait_ssm_online(cluster["instance_id"])
+        delivery = self._delivery(record)
+        image = delivery.images["console_web"].reference
+        config = record.resolved_config["cluster"]
+        bucket = record.resolved_config["backend"]["records_bucket"]
+        provider_key = self._credential_provider_key(record)
+        installer_key = (
+            f"tests/molejo/environments/{record.identity.environment_id}/artifacts/k3s/install.sh"
+        )
+        script = f"""set -Eeuo pipefail
+install -d -m 0755 /etc/rancher/k3s /usr/local/libexec/kubelet-credential-providers
+aws s3 cp 's3://{bucket}/{provider_key}' /usr/local/libexec/kubelet-credential-providers/ecr-credential-provider
+echo '{provider["sha256"]}  /usr/local/libexec/kubelet-credential-providers/ecr-credential-provider' | sha256sum -c -
+chmod 0755 /usr/local/libexec/kubelet-credential-providers/ecr-credential-provider
+cat >/etc/rancher/k3s/credential-provider-config.yaml <<'EOF'
+apiVersion: kubelet.config.k8s.io/v1
+kind: CredentialProviderConfig
+providers:
+  - name: ecr-credential-provider
+    matchImages:
+      - '*.dkr.ecr.*.amazonaws.com'
+      - '*.dkr.ecr.*.amazonaws.com.cn'
+      - '*.dkr.ecr-fips.*.amazonaws.com'
+    defaultCacheDuration: 12h
+    apiVersion: credentialprovider.kubelet.k8s.io/v1
+EOF
+aws s3 cp 's3://{bucket}/{installer_key}' /tmp/k3s-install.sh
+echo '{installer["sha256"]}  /tmp/k3s-install.sh' | sha256sum -c -
+chmod 0700 /tmp/k3s-install.sh
+INSTALL_K3S_VERSION='{config["k3s_version"]}' INSTALL_K3S_EXEC='server --disable=traefik --disable=servicelb --write-kubeconfig-mode=0600 --kubelet-arg=image-credential-provider-config=/etc/rancher/k3s/credential-provider-config.yaml --kubelet-arg=image-credential-provider-bin-dir=/usr/local/libexec/kubelet-credential-providers' /tmp/k3s-install.sh
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+k3s kubectl wait node --all --for=condition=Ready --timeout=300s
+k3s kubectl delete pod molejo-ecr-pull --ignore-not-found --wait=true
+k3s ctr images rm '{image}' || true
+k3s kubectl run molejo-ecr-pull --image='{image}' --restart=Never
+k3s kubectl wait pod/molejo-ecr-pull --for=condition=Ready --timeout=300s
+k3s kubectl delete pod molejo-ecr-pull --wait=true
+systemctl restart k3s
+for attempt in $(seq 1 60); do k3s kubectl get --raw=/readyz >/dev/null 2>&1 && break; sleep 5; done
+k3s kubectl get --raw=/readyz >/dev/null
+k3s ctr images rm '{image}' || true
+k3s kubectl run molejo-ecr-pull --image='{image}' --restart=Never
+k3s kubectl wait pod/molejo-ecr-pull --for=condition=Ready --timeout=300s
+k3s kubectl delete pod molejo-ecr-pull --wait=true
+printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='{{.metadata.uid}}')"
+"""
+        command_id = self.ssm.send_command(
+            InstanceIds=[cluster["instance_id"]],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script]},
+            TimeoutSeconds=1800,
+        )["Command"]["CommandId"]
+        invocation = self._wait_command(command_id, cluster["instance_id"])
+        match = re.search(
+            r"^cluster_uid=([^\s]+)$",
+            invocation.get("StandardOutputContent", ""),
+            re.MULTILINE,
+        )
+        if not match:
+            raise EnvironmentOperationError("cluster identity was not observed")
+        contract = ClusterOutput(
+            1,
+            COMPOSITION,
+            "cluster",
+            record.identity.environment_id,
+            record.identity.account_id,
+            record.identity.region,
+            cluster["instance_id"],
+            match.group(1),
+            config["k3s_version"],
+            config["architecture"],
+        )
+        parameter = f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
+        parameter_request = {
+            "Name": parameter,
+            "Description": "Molejo lab K3s output",
+            "Type": "String",
+            "Value": json.dumps(contract.to_dict(), separators=(",", ":"), sort_keys=True),
+            "Overwrite": True,
+        }
+        if not self._parameter_exists(parameter):
+            parameter_request["Tags"] = [
+                {"Key": "ManagedBy", "Value": "molejo-test-tools"},
+                {"Key": "EnvironmentId", "Value": record.identity.environment_id},
+            ]
+        self.ssm.put_parameter(
+            **parameter_request,
+        )
+        return {
+            "stage": "cluster",
+            "node_ready": True,
+            "architecture": config["architecture"],
+            "k3s_version": config["k3s_version"],
+            "credential_provider_version": config["credential_provider_version"],
+            "credential_provider_sha256": provider["sha256"],
+            "k3s_installer_sha256": installer["sha256"],
+            "ecr_pull_by_digest": True,
+            "pull_repeated_after_k3s_restart": True,
+            "credential_cache_duration": "12h",
+            "natural_credential_expiration_observed": False,
+            "administration": "ssm",
+            "inbound_rule_count": 0,
+            "kubeconfig_exported": False,
+        }
+
+    def _parameter_exists(self, name: str) -> bool:
+        try:
+            self.ssm.get_parameter(Name=name)
+            return True
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ParameterNotFound":
+                return False
+            raise
+
+    def _publish_credential_provider(self, record: EnvironmentRecord) -> dict[str, str]:
+        config = record.resolved_config["cluster"]
+        key = self._credential_provider_key(record)
+        bucket = record.resolved_config["backend"]["records_bucket"]
+        contents = self.store.get_bytes(bucket, key)
+        if contents is None:
+            with tempfile.TemporaryDirectory(prefix="molejo-ecr-provider-") as temporary:
+                output = Path(temporary) / "ecr-credential-provider"
+                env = {
+                    **os.environ,
+                    "CGO_ENABLED": "0",
+                    "GOOS": "linux",
+                    "GOARCH": config["architecture"],
+                    "GOBIN": temporary,
+                    "GOCACHE": str(ROOT / ".local/go-cache"),
+                    "GOMODCACHE": str(ROOT / ".local/go-mod-cache"),
+                }
+                self._run(
+                    [
+                        "go",
+                        "install",
+                        "github.com/kubernetes/cloud-provider-aws/cmd/ecr-credential-provider@"
+                        + config["credential_provider_version"],
+                    ],
+                    env=env,
+                    timeout=1800,
+                )
+                contents = output.read_bytes()
+            self.store.put_bytes(bucket, key, contents, "application/octet-stream")
+        return {"key": key, "sha256": hashlib.sha256(contents).hexdigest()}
+
+    def _publish_k3s_installer(self, record: EnvironmentRecord) -> dict[str, str]:
+        key = f"tests/molejo/environments/{record.identity.environment_id}/artifacts/k3s/install.sh"
+        bucket = record.resolved_config["backend"]["records_bucket"]
+        contents = self.store.get_bytes(bucket, key)
+        if contents is None:
+            try:
+                with urllib.request.urlopen("https://get.k3s.io", timeout=30) as response:
+                    contents = response.read()
+            except OSError as exc:
+                raise EnvironmentOperationError("K3s installer download failed") from exc
+            if not contents.startswith(b"#!/bin/sh"):
+                raise EnvironmentOperationError("K3s installer is invalid")
+            self.store.put_bytes(bucket, key, contents, "text/x-shellscript")
+        return {"key": key, "sha256": hashlib.sha256(contents).hexdigest()}
+
+    @staticmethod
+    def _agent_secret_parameters(record: EnvironmentRecord) -> tuple[str, ...]:
+        prefix = f"/molejo/labs/{record.identity.environment_id}/secrets"
+        return (
+            f"{prefix}/agent-ca-cert",
+            f"{prefix}/agent-ca-key",
+            f"{prefix}/agent-server-cert",
+            f"{prefix}/agent-server-key",
+            f"{prefix}/agent-enrollment-token",
+        )
+
+    def _ensure_agent_tls(self, record: EnvironmentRecord, server_name: str) -> dict[str, str]:
+        names = self._agent_secret_parameters(record)[:4]
+        present = [self._parameter_exists(name) for name in names]
+        if all(present):
+            return dict(zip(("ca_cert", "ca_key", "server_cert", "server_key"), names, strict=True))
+        if any(present):
+            for name, exists in zip(names, present, strict=True):
+                if exists:
+                    self.ssm.delete_parameter(Name=name)
+        with tempfile.TemporaryDirectory(prefix="molejo-agent-tls-") as temporary:
+            directory = Path(temporary)
+            ca_key, ca_cert = directory / "ca.key", directory / "ca.crt"
+            server_key, server_request = directory / "server.key", directory / "server.csr"
+            server_cert, extensions = directory / "server.crt", directory / "server.ext"
+            extensions.write_text(
+                f"subjectAltName=DNS:{server_name}\nextendedKeyUsage=serverAuth\n"
+            )
+            self._run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "30",
+                    "-sha256",
+                    "-subj",
+                    "/CN=Molejo Lab Agent CA",
+                    "-keyout",
+                    str(ca_key),
+                    "-out",
+                    str(ca_cert),
+                ],
+                timeout=60,
+            )
+            self._run(
+                [
+                    "openssl",
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-sha256",
+                    "-subj",
+                    f"/CN={server_name}",
+                    "-keyout",
+                    str(server_key),
+                    "-out",
+                    str(server_request),
+                ],
+                timeout=60,
+            )
+            self._run(
+                [
+                    "openssl",
+                    "x509",
+                    "-req",
+                    "-in",
+                    str(server_request),
+                    "-CA",
+                    str(ca_cert),
+                    "-CAkey",
+                    str(ca_key),
+                    "-CAcreateserial",
+                    "-days",
+                    "7",
+                    "-sha256",
+                    "-extfile",
+                    str(extensions),
+                    "-out",
+                    str(server_cert),
+                ],
+                timeout=60,
+            )
+            values = (
+                ca_cert.read_text(),
+                ca_key.read_text(),
+                server_cert.read_text(),
+                server_key.read_text(),
+            )
+        for name, value in zip(names, values, strict=True):
+            self.ssm.put_parameter(
+                Name=name,
+                Description="Molejo lab Agent TLS material",
+                Type="SecureString",
+                Value=value,
+                Tags=[
+                    {"Key": "ManagedBy", "Value": "molejo-test-tools"},
+                    {"Key": "EnvironmentId", "Value": record.identity.environment_id},
+                ],
+            )
+        return dict(zip(("ca_cert", "ca_key", "server_cert", "server_key"), names, strict=True))
+
+    def _api_session(
+        self, record: EnvironmentRecord
+    ) -> tuple[urllib.request.OpenerDirector, str, dict[str, Any]]:
+        control = self._control_plane_infra(record)
+        origin = f"https://{control['hostname']}"
+        password = self.ssm.get_parameter(
+            Name=self._owner_password_parameter(record), WithDecryption=True
+        )["Parameter"]["Value"]
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
+        request = urllib.request.Request(
+            origin + "/api/v1/session",
+            data=json.dumps({"username": "owner", "password": password}).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin},
+            method="POST",
+        )
+        with opener.open(request, timeout=30) as response:
+            session = json.load(response)
+        return opener, origin, session
+
+    @staticmethod
+    def _api_json(
+        opener: urllib.request.OpenerDirector,
+        origin: str,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        csrf: str = "",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
+        headers = {"Accept": "application/json", "Origin": origin}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        request = urllib.request.Request(origin + path, data=data, headers=headers, method=method)
+        with opener.open(request, timeout=30) as response:
+            if response.status == 204:
+                return {}
+            return json.load(response)
+
+    def _ensure_cluster_invitation(self, record: EnvironmentRecord) -> str:
+        opener, origin, session = self._api_session(record)
+        clusters = self._api_json(opener, origin, "GET", "/api/v1/admin/clusters")["items"]
+        name = f"molejo-{record.identity.environment_id}-k3s"
+        matches = [item for item in clusters if item["name"] == name]
+        if len(matches) > 1:
+            raise EnvironmentOperationError("runtime cluster registration is ambiguous")
+        token_name = self._agent_secret_parameters(record)[4]
+        if matches and self._parameter_exists(token_name):
+            return matches[0]["id"]
+        if matches:
+            cluster_id = matches[0]["id"]
+            invitation = self._api_json(
+                opener,
+                origin,
+                "POST",
+                f"/api/v1/admin/clusters/{cluster_id}/enrollment-invitations",
+                body={},
+                csrf=session["csrfToken"],
+            )
+        else:
+            invitation = self._api_json(
+                opener,
+                origin,
+                "POST",
+                "/api/v1/admin/clusters",
+                body={"name": name},
+                csrf=session["csrfToken"],
+            )
+            cluster_id = invitation["clusterId"]
+        token = invitation["enrollmentToken"]
+        if len(token) != 64:
+            raise EnvironmentOperationError("cluster enrollment token is invalid")
+        self.ssm.put_parameter(
+            Name=token_name,
+            Description="Molejo lab Agent enrollment token",
+            Type="SecureString",
+            Value=token,
+            Tags=[
+                {"Key": "ManagedBy", "Value": "molejo-test-tools"},
+                {"Key": "EnvironmentId", "Value": record.identity.environment_id},
+            ],
+        )
+        return cluster_id
+
+    def _runtime_task_definition(
+        self, record: EnvironmentRecord, control: dict[str, Any], tls_names: dict[str, str]
+    ) -> str:
+        current = self.ecs.describe_task_definition(taskDefinition=control["task_definition_arn"])[
+            "taskDefinition"
+        ]
+        containers = current["containerDefinitions"]
+        control_container = next(item for item in containers if item["name"] == "control-plane-api")
+        environment = {
+            item["name"]: item["value"] for item in control_container.get("environment", [])
+        }
+        environment.update(
+            {"MOLEJO_AGENT_GRPC_ADDR": ":8443", "MOLEJO_AGENT_CERTIFICATE_TTL": "168h"}
+        )
+        control_container["environment"] = [
+            {"name": name, "value": value} for name, value in sorted(environment.items())
+        ]
+        secret_variables = {
+            "MOLEJO_AGENT_CA_CERT_PEM": tls_names["ca_cert"],
+            "MOLEJO_AGENT_CA_KEY_PEM": tls_names["ca_key"],
+            "MOLEJO_AGENT_SERVER_CERT_PEM": tls_names["server_cert"],
+            "MOLEJO_AGENT_SERVER_KEY_PEM": tls_names["server_key"],
+        }
+        existing = {
+            item["name"]: item["valueFrom"] for item in control_container.get("secrets", [])
+        }
+        for name, parameter in secret_variables.items():
+            existing[name] = (
+                f"arn:aws:ssm:{record.identity.region}:{record.identity.account_id}:"
+                f"parameter{parameter}"
+            )
+        control_container["secrets"] = [
+            {"name": name, "valueFrom": value} for name, value in sorted(existing.items())
+        ]
+        response = self.ecs.register_task_definition(
+            family=f"molejo-{record.identity.environment_id}-control-plane-runtime",
+            taskRoleArn=current["taskRoleArn"],
+            executionRoleArn=current["executionRoleArn"],
+            networkMode=current["networkMode"],
+            containerDefinitions=containers,
+            requiresCompatibilities=["FARGATE"],
+            cpu=current["cpu"],
+            memory=current["memory"],
+            runtimePlatform=current["runtimePlatform"],
+            tags=[
+                {"key": "ManagedBy", "value": "molejo-test-tools"},
+                {"key": "EnvironmentId", "value": record.identity.environment_id},
+            ],
+        )
+        return response["taskDefinition"]["taskDefinitionArn"]
+
+    def _install_runtime(
+        self,
+        record: EnvironmentRecord,
+        instance_id: str,
+        cluster_id: str,
+        private_name: str,
+    ) -> None:
+        delivery = self._delivery(record)
+        bucket = record.resolved_config["backend"]["records_bucket"]
+        cli = delivery.artifacts["molejoctl"]
+        chart = delivery.artifacts["molejo_cluster_chart"]
+        cli_key = self._artifact_key(record, cli)
+        chart_key = self._artifact_key(record, chart)
+        token_name = self._agent_secret_parameters(record)[4]
+        chart_version = f"0.0.0-lab.{delivery.source_revision[:12]}"
+        enrollment_url = f"https://{self._control_plane_infra(record)['hostname']}/agent/v1/enroll"
+        script = f"""set -Eeuo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+aws s3 cp 's3://{bucket}/{cli_key}' /usr/local/bin/molejoctl
+echo '{cli.sha256}  /usr/local/bin/molejoctl' | sha256sum -c -
+chmod 0755 /usr/local/bin/molejoctl
+aws s3 cp 's3://{bucket}/{chart_key}' /tmp/molejo-cluster.tgz
+echo '{chart.sha256}  /tmp/molejo-cluster.tgz' | sha256sum -c -
+molejoctl platform runtime install --kube-context default --version '{chart_version}' --chart-path /tmp/molejo-cluster.tgz
+TOKEN=$(aws ssm get-parameter --name '{token_name}' --with-decryption --query Parameter.Value --output text)
+k3s kubectl -n molejo-system create configmap cluster-agent-connection --from-literal=MOLEJO_AGENT_ENROLLMENT_URL='{enrollment_url}' --from-literal=MOLEJO_AGENT_GRPC_ADDRESS='{private_name}:8443' --from-literal=MOLEJO_AGENT_GRPC_SERVER_NAME='{private_name}' --dry-run=client -o yaml | k3s kubectl apply -f -
+k3s kubectl -n molejo-system create secret generic molejo-agent-enrollment --from-literal=token="$TOKEN" --dry-run=client -o yaml | k3s kubectl apply -f -
+unset TOKEN
+k3s kubectl -n molejo-system rollout restart deployment/cluster-agent
+k3s kubectl -n molejo-system rollout status deployment/cluster-agent --timeout=300s
+k3s kubectl -n molejo-system rollout status deployment/platform-operator --timeout=300s
+molejoctl platform runtime install --kube-context default --version '{chart_version}' --chart-path /tmp/molejo-cluster.tgz
+for attempt in $(seq 1 60); do test -z "$(k3s kubectl -n molejo-system get secret molejo-agent-enrollment -o jsonpath='{{.data.token}}')" && break; sleep 5; done
+test -z "$(k3s kubectl -n molejo-system get secret molejo-agent-enrollment -o jsonpath='{{.data.token}}')"
+test -n "$(k3s kubectl -n molejo-system get secret molejo-agent-identity -o jsonpath='{{.data.tls\\.crt}}')"
+getent hosts '{private_name}' >/dev/null
+if echo | timeout 15 openssl s_client -connect '{private_name}:8443' -servername '{private_name}' -quiet >/dev/null 2>&1; then exit 42; fi
+printf 'cluster_id=%s\n' '{cluster_id}'
+"""
+        command_id = self.ssm.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script]},
+            TimeoutSeconds=1800,
+        )["Command"]["CommandId"]
+        self._wait_command(command_id, instance_id)
+
+    def _wait_cluster_active(
+        self, record: EnvironmentRecord, cluster_id: str, previous_seen: str = ""
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + 600
+        last: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            opener, origin, _ = self._api_session(record)
+            last = self._api_json(opener, origin, "GET", f"/api/v1/admin/clusters/{cluster_id}")
+            if (
+                last.get("status") == "Active"
+                and last.get("lastSeenAt")
+                and last.get("lastSeenAt") != previous_seen
+            ):
+                return last
+            time.sleep(5)
+        raise EnvironmentOperationError("cluster Agent did not become active")
+
+    def _ensure_workspace_cluster(self, record: EnvironmentRecord, cluster_id: str) -> None:
+        workspace_id = self._control_plane_infra(record)["workspace_id"]
+        opener, origin, session = self._api_session(record)
+        path = f"/api/v1/workspaces/{workspace_id}/clusters"
+        items = self._api_json(opener, origin, "GET", path)["items"]
+        if cluster_id not in {item["clusterId"] for item in items}:
+            self._api_json(
+                opener,
+                origin,
+                "POST",
+                path,
+                body={"clusterId": cluster_id},
+                csrf=session["csrfToken"],
+                idempotency_key=f"runtime-{record.identity.environment_id}",
+            )
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            items = self._api_json(opener, origin, "GET", path)["items"]
+            match = next((item for item in items if item["clusterId"] == cluster_id), None)
+            if match and match.get("state") == "Ready":
+                return
+            time.sleep(5)
+        raise EnvironmentOperationError("workspace cluster did not become ready")
+
+    def _verify_runtime(self, record: EnvironmentRecord, proof: dict[str, Any]) -> dict[str, Any]:
+        runtime = proof.get("outputs", {}).get("runtime", {})
+        if not isinstance(runtime, dict) or not {
+            "namespace_id",
+            "service_id",
+            "service_arn",
+            "agent_grpc_hostname",
+        }.issubset(runtime):
+            raise EnvironmentOperationError("runtime infrastructure output is incomplete")
+        tls_names = self._ensure_agent_tls(record, runtime["agent_grpc_hostname"])
+        cluster_id = self._ensure_cluster_invitation(record)
+        control = self._control_plane_infra(record)
+        runtime_definition = self._runtime_task_definition(record, control, tls_names)
+        self.ecs.update_service(
+            cluster=control["cluster_arn"],
+            service=control["service_name"],
+            taskDefinition=runtime_definition,
+            serviceRegistries=[{"registryArn": runtime["service_arn"]}],
+            forceNewDeployment=True,
+        )
+        self.ecs.get_waiter("services_stable").wait(
+            cluster=control["cluster_arn"],
+            services=[control["service_name"]],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 120},
+        )
+        cluster_output = json.loads(
+            self.ssm.get_parameter(
+                Name=f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
+            )["Parameter"]["Value"]
+        )
+        instance_id = cluster_output["data"]["instance_id"]
+        self._install_runtime(record, instance_id, cluster_id, runtime["agent_grpc_hostname"])
+        observed = self._wait_cluster_active(record, cluster_id)
+        self._ensure_workspace_cluster(record, cluster_id)
+        first_tasks = self.ecs.list_tasks(
+            cluster=control["cluster_arn"], serviceName=control["service_name"]
+        )["taskArns"]
+        self.ecs.update_service(
+            cluster=control["cluster_arn"],
+            service=control["service_name"],
+            forceNewDeployment=True,
+        )
+        self.ecs.get_waiter("services_stable").wait(
+            cluster=control["cluster_arn"],
+            services=[control["service_name"]],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 120},
+        )
+        replacement_tasks = self.ecs.list_tasks(
+            cluster=control["cluster_arn"], serviceName=control["service_name"]
+        )["taskArns"]
+        if replacement_tasks == first_tasks:
+            raise EnvironmentOperationError("runtime control plane replacement was not observed")
+        reconnected = self._wait_cluster_active(record, cluster_id, observed["lastSeenAt"])
+        self._ensure_workspace_cluster(record, cluster_id)
+        return {
+            "stage": "runtime",
+            "cluster_id": cluster_id,
+            "agent_status": reconnected["status"],
+            "workspace_cluster_ready": True,
+            "mtls_private_discovery": True,
+            "identity_without_certificate_rejected": True,
+            "runtime_install_repeated": True,
+            "task_replacement_observed": True,
+            "agent_reconnected": True,
+        }
+
+    def _resolve_testkit_release(self) -> dict[str, str]:
+        try:
+            with urllib.request.urlopen(
+                "https://api.github.com/repos/molejo-platform/testkit/releases/latest",
+                timeout=30,
+            ) as response:
+                release = json.load(response)
+        except (OSError, ValueError) as exc:
+            raise EnvironmentOperationError("latest Testkit release resolution failed") from exc
+        tag = release.get("tag_name", "")
+        body = release.get("body", "")
+        match = re.search(r"Immutable multi-platform digest: `?(sha256:[a-f0-9]{64})", body)
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or match is None:
+            raise EnvironmentOperationError("latest Testkit release lacks immutable provenance")
+        return {
+            "release": tag,
+            "source": f"ghcr.io/molejo-platform/testkit@{match.group(1)}",
+            "source_digest": match.group(1),
+            "published_at": release.get("published_at", ""),
+        }
+
+    def _publish_testkit(self, record: EnvironmentRecord, repository: str) -> dict[str, str]:
+        release = self._resolve_testkit_release()
+        token = self.ecr.get_authorization_token()["authorizationData"][0]
+        username, password = base64.b64decode(token["authorizationToken"]).decode().split(":", 1)
+        docker_config = Path(tempfile.mkdtemp(prefix="molejo-testkit-docker-"))
+        docker_config.chmod(0o700)
+        env = {**os.environ, "DOCKER_CONFIG": str(docker_config)}
+        try:
+            self._run(
+                [
+                    "docker",
+                    "login",
+                    "--username",
+                    username,
+                    "--password-stdin",
+                    token["proxyEndpoint"],
+                ],
+                env=env,
+                input_text=password,
+                timeout=60,
+            )
+            tag = release["release"].removeprefix("v")
+            self._run(
+                [
+                    "docker",
+                    "buildx",
+                    "imagetools",
+                    "create",
+                    "--tag",
+                    f"{repository}:{tag}",
+                    release["source"],
+                ],
+                env=env,
+                timeout=1800,
+            )
+        finally:
+            shutil.rmtree(docker_config, ignore_errors=True)
+        repository_name = repository.split("/", 1)[1]
+        for _ in range(60):
+            try:
+                image = self.ecr.describe_images(
+                    repositoryName=repository_name,
+                    imageIds=[{"imageTag": release["release"].removeprefix("v")}],
+                )["imageDetails"][0]
+                break
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "ImageNotFoundException":
+                    raise
+                time.sleep(5)
+        else:
+            raise EnvironmentOperationError("Testkit image did not become available in ECR")
+        return {
+            **release,
+            "destination": f"{repository}@{image['imageDigest']}",
+            "destination_digest": image["imageDigest"],
+        }
+
+    def _prepare_http_edge(
+        self, record: EnvironmentRecord, instance_id: str, edge: dict[str, Any]
+    ) -> None:
+        exact = edge["exact_hostname"]
+        wildcard = f"*.{record.resolved_config['domain']['base_domain']}"
+        script = f"""set -Eeuo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+cat >/tmp/traefik-chart.yaml <<'EOF'
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  chart: https://traefik.github.io/charts/traefik/traefik-41.2.0.tgz
+  version: 41.2.0
+  targetNamespace: traefik
+  createNamespace: true
+  valuesContent: |-
+    providers:
+      kubernetesGateway:
+        enabled: true
+    service:
+      type: NodePort
+    ports:
+      websecure:
+        nodePort: {edge["node_port"]}
+        expose:
+          default: true
+EOF
+k3s kubectl apply -f /tmp/traefik-chart.yaml
+k3s kubectl -n traefik rollout status deployment/traefik --timeout=300s
+k3s kubectl create namespace publication-edge --dry-run=client -o yaml | k3s kubectl apply -f -
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -sha256 -subj '/CN={exact}' -addext 'subjectAltName=DNS:{exact},DNS:{wildcard}' -keyout /tmp/edge.key -out /tmp/edge.crt >/dev/null 2>&1
+k3s kubectl -n publication-edge create secret tls edge-tls --cert=/tmp/edge.crt --key=/tmp/edge.key --dry-run=client -o yaml | k3s kubectl apply -f -
+cat >/tmp/molejo-edge.yaml <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: external
+  namespace: publication-edge
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: apex
+      protocol: HTTPS
+      port: 443
+      hostname: "{exact}"
+      tls:
+        mode: Terminate
+        certificateRefs: [{{kind: Secret, name: edge-tls}}]
+      allowedRoutes:
+        namespaces: {{from: All}}
+    - name: pool
+      protocol: HTTPS
+      port: 443
+      hostname: "{wildcard}"
+      tls:
+        mode: Terminate
+        certificateRefs: [{{kind: Secret, name: edge-tls}}]
+      allowedRoutes:
+        namespaces: {{from: All}}
+EOF
+k3s kubectl apply -f /tmp/molejo-edge.yaml
+k3s kubectl -n publication-edge wait gateway/external --for=condition=Programmed --timeout=300s
+"""
+        command_id = self.ssm.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script]},
+            TimeoutSeconds=900,
+        )["Command"]["CommandId"]
+        self._wait_command(command_id, instance_id)
+
+    def _wait_edge_healthy(self, target_group_arn: str) -> None:
+        for _ in range(80):
+            targets = self.elbv2.describe_target_health(TargetGroupArn=target_group_arn)[
+                "TargetHealthDescriptions"
+            ]
+            if targets and all(item["TargetHealth"]["State"] == "healthy" for item in targets):
+                return
+            time.sleep(5)
+        raise EnvironmentOperationError("HTTP edge target did not become healthy")
+
+    def _start_private_probe(self, instance_id: str) -> str:
+        script = """set -Eeuo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+for attempt in $(seq 1 300); do
+  LINE=$(k3s kubectl get services -A -l app.kubernetes.io/managed-by=molejo-platform-operator -o jsonpath='{range .items[*]}{.spec.clusterIP}{" "}{.spec.ports[0].port}{"\\n"}{end}' | head -n1)
+  if test -n "$LINE"; then
+    set -- $LINE
+    BODY=$(curl -fsS --max-time 10 "http://$1:$2/") && test -n "$BODY" && exit 0
+  fi
+  sleep 2
+done
+exit 1
+"""
+        return self.ssm.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script]},
+            TimeoutSeconds=900,
+        )["Command"]["CommandId"]
+
+    def _run_conformance(
+        self,
+        record: EnvironmentRecord,
+        edge: dict[str, Any],
+        image: str,
+        cluster_id: str,
+        cluster_uid: str,
+        profile: str,
+    ) -> dict[str, Any]:
+        local = ROOT / ".local/aws-fargate-k3s" / record.identity.environment_id
+        local.mkdir(parents=True, exist_ok=True, mode=0o700)
+        binary = local / "molejo-conformance"
+        env = {**os.environ, "GOCACHE": str(ROOT / ".local/go-cache")}
+        self._run(
+            [
+                "go",
+                "-C",
+                "tools",
+                "build",
+                "-trimpath",
+                "-o",
+                str(binary),
+                "./cmd/molejo-conformance",
+            ],
+            env=env,
+            timeout=600,
+        )
+        password_file = local / "owner-password"
+        output = local / f"{profile}-{uuid4().hex}"
+        control = self._control_plane_infra(record)
+        ca_file = ssl.get_default_verify_paths().cafile
+        if not ca_file or not Path(ca_file).is_file():
+            raise EnvironmentOperationError("system CA bundle is unavailable")
+        password_file.unlink(missing_ok=True)
+        descriptor = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(
+                self.ssm.get_parameter(
+                    Name=self._owner_password_parameter(record), WithDecryption=True
+                )["Parameter"]["Value"]
+            )
+        arguments = [
+            str(binary),
+            "run",
+            "--profile",
+            profile,
+            "--endpoint",
+            f"https://{control['hostname']}",
+            "--server-name",
+            control["hostname"],
+            "--host",
+            control["hostname"],
+            "--origin",
+            f"https://{control['hostname']}",
+            "--ca-file",
+            ca_file,
+            "--password-file",
+            str(password_file),
+            "--image",
+            image,
+            "--output",
+            str(output),
+            "--cluster-id",
+            cluster_id,
+            "--cluster-uid",
+            cluster_uid,
+            "--kube-context",
+            "default",
+            "--disposable-target",
+            "--timeout",
+            "15m",
+        ]
+        if profile == "http-publication":
+            arguments.extend(
+                [
+                    "--publication-manage-binding",
+                    "--publication-gateway-namespace",
+                    "publication-edge",
+                    "--publication-gateway-name",
+                    "external",
+                    "--publication-exact-host",
+                    edge["exact_hostname"],
+                    "--publication-pool-domain",
+                    record.resolved_config["domain"]["base_domain"],
+                    "--publication-pool-label",
+                    f"pool-{record.identity.environment_id}",
+                    "--publication-exact-listener",
+                    "apex",
+                    "--publication-pool-listener",
+                    "pool",
+                    "--publication-exact-listener-hostname",
+                    edge["exact_hostname"],
+                    "--publication-pool-listener-hostname",
+                    f"*.{record.resolved_config['domain']['base_domain']}",
+                    "--publication-probe-address",
+                    f"{edge['load_balancer_dns']}:443",
+                    "--publication-ca-file",
+                    ca_file,
+                ]
+            )
+        try:
+            self._run(arguments, timeout=1200)
+        finally:
+            password_file.unlink(missing_ok=True)
+        report_path = output / "report.json"
+        report = json.loads(report_path.read_text())
+        if report.get("status") != "PASS" or report.get("cleanup", {}).get("status") != "PASS":
+            raise EnvironmentOperationError(f"{profile} conformance did not pass with cleanup")
+        bucket = record.resolved_config["backend"]["records_bucket"]
+        prefix = (
+            f"tests/molejo/environments/{record.identity.environment_id}/"
+            f"conformance/{profile}/{report['runId']}"
+        )
+        for filename, content_type in (
+            ("report.json", "application/json"),
+            ("junit.xml", "application/xml"),
+        ):
+            self.store.put_bytes(
+                bucket, f"{prefix}/{filename}", (output / filename).read_bytes(), content_type
+            )
+        return {
+            "profile": report["profile"]["id"],
+            "status": report["status"],
+            "cleanup": report["cleanup"]["status"],
+            "run_id": report["runId"],
+            "evidence_prefix": f"s3://{bucket}/{prefix}/",
+        }
+
+    def _verify_stateless_application(
+        self, record: EnvironmentRecord, proof: dict[str, Any]
+    ) -> dict[str, Any]:
+        edge = proof.get("outputs", {}).get("edge", {})
+        if not isinstance(edge, dict) or not {
+            "load_balancer_arn",
+            "load_balancer_dns",
+            "target_group_arn",
+            "exact_hostname",
+            "pool_hostname",
+            "node_port",
+            "testkit_repository",
+        }.issubset(edge):
+            raise EnvironmentOperationError("stateless edge output is incomplete")
+        cluster_contract = ClusterOutput.from_dict(
+            json.loads(
+                self.ssm.get_parameter(
+                    Name=f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
+                )["Parameter"]["Value"]
+            ),
+            record.identity,
+        )
+        testkit = self._publish_testkit(record, edge["testkit_repository"])
+        self._prepare_http_edge(record, cluster_contract.instance_id, edge)
+        self._wait_edge_healthy(edge["target_group_arn"])
+        opener, origin, _ = self._api_session(record)
+        clusters = self._api_json(opener, origin, "GET", "/api/v1/admin/clusters")["items"]
+        matches = [
+            item
+            for item in clusters
+            if item["name"] == f"molejo-{record.identity.environment_id}-k3s"
+        ]
+        if len(matches) != 1:
+            raise EnvironmentOperationError("runtime cluster registration is missing")
+        cluster_id = matches[0]["id"]
+        private_command = self._start_private_probe(cluster_contract.instance_id)
+        alpha = self._run_conformance(
+            record,
+            edge,
+            testkit["destination"],
+            cluster_id,
+            cluster_contract.cluster_uid,
+            "alpha-core",
+        )
+        self._wait_command(private_command, cluster_contract.instance_id)
+        publication = self._run_conformance(
+            record,
+            edge,
+            testkit["destination"],
+            cluster_id,
+            cluster_contract.cluster_uid,
+            "http-publication",
+        )
+        return {
+            "stage": "stateless_application",
+            "testkit_release": testkit["release"],
+            "testkit_source_digest": testkit["source_digest"],
+            "testkit_destination_digest": testkit["destination_digest"],
+            "private_workload_probe": "passed",
+            "public_tls_probe": "passed",
+            "alpha_core": alpha,
+            "http_publication": publication,
+            "withdrawal_and_fixture_cleanup": True,
+            "edge_lifecycle": "environment-owned-temporary",
+        }
 
     def _verify_database(
         self, record: EnvironmentRecord, database: dict[str, Any]
@@ -932,7 +2537,7 @@ class AwsStageActions:
             time.sleep(5)
         raise EnvironmentOperationError("database probe did not become available in SSM")
 
-    def _wait_command(self, command_id: str, instance_id: str) -> None:
+    def _wait_command(self, command_id: str, instance_id: str) -> dict[str, Any]:
         terminal = {"Success", "Cancelled", "TimedOut", "Failed", "Cancelling"}
         for _ in range(180):
             try:
@@ -946,10 +2551,10 @@ class AwsStageActions:
                 raise
             if invocation["Status"] in terminal:
                 if invocation["Status"] != "Success":
-                    raise EnvironmentOperationError("database probe command failed")
-                return
+                    raise EnvironmentOperationError("remote command failed")
+                return invocation
             time.sleep(5)
-        raise EnvironmentOperationError("database probe command timed out")
+        raise EnvironmentOperationError("remote command timed out")
 
     def _verify_host(
         self,

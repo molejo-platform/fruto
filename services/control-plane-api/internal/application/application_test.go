@@ -2,10 +2,41 @@ package application
 
 import (
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestReadAgentTLSMaterialSupportsFileOrInjectedPEM(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, []byte("from-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_AGENT_TLS_FILE", path)
+	material, configured, err := readAgentTLSMaterial("TEST_AGENT_TLS_FILE", "TEST_AGENT_TLS_PEM", "test material")
+	if err != nil || !configured || string(material) != "from-file" {
+		t.Fatalf("file material configured=%t err=%v value=%q", configured, err, material)
+	}
+
+	t.Setenv("TEST_AGENT_TLS_FILE", "")
+	t.Setenv("TEST_AGENT_TLS_PEM", "from-environment")
+	material, configured, err = readAgentTLSMaterial("TEST_AGENT_TLS_FILE", "TEST_AGENT_TLS_PEM", "test material")
+	if err != nil || !configured || string(material) != "from-environment" {
+		t.Fatalf("environment material configured=%t err=%v value=%q", configured, err, material)
+	}
+}
+
+func TestReadAgentTLSMaterialRejectsAmbiguousSource(t *testing.T) {
+	t.Setenv("TEST_AGENT_TLS_FILE", filepath.Join(t.TempDir(), "ca.pem"))
+	t.Setenv("TEST_AGENT_TLS_PEM", "from-environment")
+	_, _, err := readAgentTLSMaterial("TEST_AGENT_TLS_FILE", "TEST_AGENT_TLS_PEM", "test material")
+	if err == nil || !strings.Contains(err.Error(), "both file and PEM value") {
+		t.Fatalf("error = %v", err)
+	}
+}
 
 func TestAgentGRPCShutdownDoesNotWaitForStalledHandshake(t *testing.T) {
 	baseListener, err := net.Listen("tcp", "127.0.0.1:0")

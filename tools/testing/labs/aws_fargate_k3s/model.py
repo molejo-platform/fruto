@@ -23,6 +23,8 @@ STAGES = (
     "control_plane_host",
     "control_plane",
     "cluster",
+    "runtime",
+    "stateless_application",
 )
 
 _ACCOUNT_RE = re.compile(r"\d{12}")
@@ -1044,6 +1046,8 @@ _STAGE_SECTIONS = {
     "control_plane_host": ("domain", "control_plane_host"),
     "control_plane": ("control_plane",),
     "cluster": ("cluster",),
+    "runtime": ("control_plane", "cluster"),
+    "stateless_application": ("domain", "control_plane", "cluster"),
 }
 
 _LIFECYCLE = (
@@ -1116,6 +1120,22 @@ _LIFECYCLE = (
         "environment",
         "cluster",
         ("installer", "substrate_checks"),
+        "delete",
+    ),
+    LifecycleEntry(
+        "runtime_channel",
+        "runtime",
+        "environment",
+        "runtime",
+        ("control_plane", "cluster_agent"),
+        "delete",
+    ),
+    LifecycleEntry(
+        "application_edge",
+        "stateless_application",
+        "environment",
+        "stateless_application",
+        ("conformance",),
         "delete",
     ),
 )

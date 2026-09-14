@@ -367,14 +367,14 @@ def test_status_is_read_only_and_teardown_preserves_other_environments():
         )
 
 
-def test_teardown_rejects_a_stage_owned_by_a_future_milestone():
+def test_teardown_rejects_a_completed_stage_without_an_executor():
     store = FakeStore()
     states = FakeStateFactory()
     locator = setup_environment(store, states, ["aaaaa"])
     control = store.controls[("locks", locator.control_key)]
     control["completed_through"] = "control_plane"
 
-    with pytest.raises(EnvironmentOperationError, match="does not support teardown"):
+    with pytest.raises(EnvironmentOperationError, match="managed stage executor is unavailable"):
         manager(store, states, []).teardown(locator)
 
 

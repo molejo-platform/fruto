@@ -223,14 +223,26 @@ func gracefulStopGRPC(server *grpc.Server, timeout time.Duration) {
 }
 
 func configureAgentPairing(registry *store.Store, dispatcher controlagent.RuntimeDispatcher, runtimeQueries *controlagent.RuntimeQueryBroker) (api.AgentCertificateSigner, []byte, string, *grpc.Server, net.Listener, error) {
-	caCertificatePath := strings.TrimSpace(os.Getenv("MOLEJO_AGENT_CA_CERT_FILE"))
-	caKeyPath := strings.TrimSpace(os.Getenv("MOLEJO_AGENT_CA_KEY_FILE"))
-	serverCertificatePath := strings.TrimSpace(os.Getenv("MOLEJO_AGENT_SERVER_CERT_FILE"))
-	serverKeyPath := strings.TrimSpace(os.Getenv("MOLEJO_AGENT_SERVER_KEY_FILE"))
-	configured := []string{caCertificatePath, caKeyPath, serverCertificatePath, serverKeyPath}
+	caCertificatePEM, caCertificateProvided, err := readAgentTLSMaterial("MOLEJO_AGENT_CA_CERT_FILE", "MOLEJO_AGENT_CA_CERT_PEM", "Agent CA certificate")
+	if err != nil {
+		return nil, nil, "", nil, nil, err
+	}
+	caKeyPEM, caKeyProvided, err := readAgentTLSMaterial("MOLEJO_AGENT_CA_KEY_FILE", "MOLEJO_AGENT_CA_KEY_PEM", "Agent CA key")
+	if err != nil {
+		return nil, nil, "", nil, nil, err
+	}
+	serverCertificatePEM, serverCertificateProvided, err := readAgentTLSMaterial("MOLEJO_AGENT_SERVER_CERT_FILE", "MOLEJO_AGENT_SERVER_CERT_PEM", "Agent gRPC server certificate")
+	if err != nil {
+		return nil, nil, "", nil, nil, err
+	}
+	serverKeyPEM, serverKeyProvided, err := readAgentTLSMaterial("MOLEJO_AGENT_SERVER_KEY_FILE", "MOLEJO_AGENT_SERVER_KEY_PEM", "Agent gRPC server key")
+	if err != nil {
+		return nil, nil, "", nil, nil, err
+	}
+	configured := []bool{caCertificateProvided, caKeyProvided, serverCertificateProvided, serverKeyProvided}
 	provided := 0
 	for _, value := range configured {
-		if value != "" {
+		if value {
 			provided++
 		}
 	}
@@ -240,14 +252,6 @@ func configureAgentPairing(registry *store.Store, dispatcher controlagent.Runtim
 	if provided != len(configured) {
 		return nil, nil, "", nil, nil, fmt.Errorf("Agent pairing TLS configuration is incomplete")
 	}
-	caCertificatePEM, err := os.ReadFile(caCertificatePath)
-	if err != nil {
-		return nil, nil, "", nil, nil, fmt.Errorf("read Agent CA certificate: %w", err)
-	}
-	caKeyPEM, err := os.ReadFile(caKeyPath)
-	if err != nil {
-		return nil, nil, "", nil, nil, fmt.Errorf("read Agent CA key: %w", err)
-	}
 	validity, err := durationEnv("MOLEJO_AGENT_CERTIFICATE_TTL", 7*24*time.Hour)
 	if err != nil {
 		return nil, nil, "", nil, nil, err
@@ -256,7 +260,7 @@ func configureAgentPairing(registry *store.Store, dispatcher controlagent.Runtim
 	if err != nil {
 		return nil, nil, "", nil, nil, err
 	}
-	serverCertificate, err := tls.LoadX509KeyPair(serverCertificatePath, serverKeyPath)
+	serverCertificate, err := tls.X509KeyPair(serverCertificatePEM, serverKeyPEM)
 	if err != nil {
 		return nil, nil, "", nil, nil, fmt.Errorf("load Agent gRPC server identity: %w", err)
 	}
@@ -265,11 +269,10 @@ func configureAgentPairing(registry *store.Store, dispatcher controlagent.Runtim
 		return nil, nil, "", nil, nil, fmt.Errorf("Agent CA certificate is invalid")
 	}
 	serverCAPEM := caCertificatePEM
-	if path := strings.TrimSpace(os.Getenv("MOLEJO_AGENT_SERVER_CA_CERT_FILE")); path != "" {
-		serverCAPEM, err = os.ReadFile(path)
-		if err != nil {
-			return nil, nil, "", nil, nil, fmt.Errorf("read Agent server CA certificate: %w", err)
-		}
+	if material, configured, readErr := readAgentTLSMaterial("MOLEJO_AGENT_SERVER_CA_CERT_FILE", "MOLEJO_AGENT_SERVER_CA_CERT_PEM", "Agent server CA certificate"); readErr != nil {
+		return nil, nil, "", nil, nil, readErr
+	} else if configured {
+		serverCAPEM = material
 		serverRoots := x509.NewCertPool()
 		if !serverRoots.AppendCertsFromPEM(serverCAPEM) {
 			return nil, nil, "", nil, nil, fmt.Errorf("Agent server CA certificate is invalid")
@@ -289,6 +292,25 @@ func configureAgentPairing(registry *store.Store, dispatcher controlagent.Runtim
 	service.ConfigureRuntimeQueries(runtimeQueries)
 	clusteragentv1alpha1.RegisterClusterAgentServiceServer(grpcServer, service)
 	return signer, serverCAPEM, trustBundleID, grpcServer, listener, nil
+}
+
+func readAgentTLSMaterial(fileVariable, pemVariable, description string) ([]byte, bool, error) {
+	path := strings.TrimSpace(os.Getenv(fileVariable))
+	value := os.Getenv(pemVariable)
+	if path != "" && strings.TrimSpace(value) != "" {
+		return nil, false, fmt.Errorf("%s is configured by both file and PEM value", description)
+	}
+	if path != "" {
+		material, err := os.ReadFile(path)
+		if err != nil {
+			return nil, false, fmt.Errorf("read %s: %w", description, err)
+		}
+		return material, true, nil
+	}
+	if strings.TrimSpace(value) != "" {
+		return []byte(value), true, nil
+	}
+	return nil, false, nil
 }
 
 func runParameterWorker() error {

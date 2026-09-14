@@ -400,7 +400,7 @@ class EnvironmentManager:
         current = self._load_control(locator)
         while current["completed_through"] != "environment":
             stage = current["completed_through"]
-            if stage not in {"registry", "database", "control_plane_host"}:
+            if stage not in STAGES[1:]:
                 raise EnvironmentOperationError("executor does not support teardown of this stage")
             if self.stage_factory is None or self.stage_actions is None:
                 raise EnvironmentOperationError("managed stage executor is unavailable")
@@ -414,6 +414,9 @@ class EnvironmentManager:
                 stage,
                 values,
             )
+            before_destroy = getattr(self.stage_actions, "before_destroy", None)
+            if before_destroy is not None:
+                before_destroy(stage, record, stage_proofs.get(stage))
             destroy_proof = stack.destroy()
             teardown_evidence = self.stage_actions.verify_destroyed(
                 stage,
@@ -643,7 +646,7 @@ class EnvironmentManager:
         in_progress = control.get("in_progress_stage")
         if in_progress is not None and (
             lifecycle != "provisioning"
-            or in_progress not in STAGES[1:4]
+            or in_progress not in STAGES[1:]
             or STAGES.index(in_progress) > STAGES.index(target)
         ):
             raise EnvironmentOperationError("in-progress stage is invalid")

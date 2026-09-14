@@ -11,4 +11,14 @@ describe("Console API proxy", () => {
     expect(configuration).toContain("proxy_ssl_server_name on");
     expect(configuration).toContain("proxy_ssl_name control-plane-api.molejo-control-plane.svc.cluster.local");
   });
+
+  it("supports a Fargate sidecar over loopback without embedding an AWS endpoint", () => {
+    const configuration = readFileSync(new URL("../../local-http.conf", import.meta.url), "utf8");
+    const entrypoint = readFileSync(new URL("../../entrypoint.sh", import.meta.url), "utf8");
+
+    expect(configuration).toContain("proxy_pass http://127.0.0.1:8081");
+    expect(configuration).toContain("X-Forwarded-Proto $molejo_forwarded_proto");
+    expect(entrypoint).toContain("MOLEJO_CONSOLE_API_MODE:-kubernetes");
+    expect(entrypoint).toContain("local-http)");
+  });
 });

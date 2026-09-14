@@ -36,7 +36,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--locator-out", type=Path)
     result.add_argument("--profile", required=True)
     result.add_argument("--confirm-environment")
-    result.add_argument("--through", choices=STAGES[:4])
+    result.add_argument("--through", choices=STAGES)
     result.add_argument("--apply", action="store_true")
     return result
 

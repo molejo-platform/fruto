@@ -17,6 +17,11 @@ STACKS = {
     "registry": ROOT / "tools/testing/labs/opentofu/aws-fargate-k3s-registry",
     "database": ROOT / "tools/testing/labs/opentofu/aws-fargate-k3s-database",
     "control_plane_host": ROOT / "tools/testing/labs/opentofu/aws-fargate-k3s-control-plane-host",
+    "control_plane": ROOT / "tools/testing/labs/opentofu/aws-fargate-k3s-control-plane",
+    "cluster": ROOT / "tools/testing/labs/opentofu/aws-fargate-k3s-cluster",
+    "runtime": ROOT / "tools/testing/labs/opentofu/aws-fargate-k3s-runtime",
+    "stateless_application": ROOT
+    / "tools/testing/labs/opentofu/aws-fargate-k3s-stateless-application",
 }
 TOFU_VERSION = "1.12.6"
 
@@ -171,7 +176,7 @@ class EnvironmentState:
 
 
 class CompositionStack:
-    """One explicit environment-owned stack for the M3-M5 composition."""
+    """One explicit environment-owned stack for the M3-M9 composition."""
 
     def __init__(
         self,

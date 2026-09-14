@@ -4,9 +4,9 @@ This package contains the contracts and local environment lifecycle for the
 `aws-fargate-k3s` test composition. The Control Plane and Console are intended to
 run on ECS Fargate, while application workloads run on a single-server K3s cluster.
 
-The version 1 configuration remains side-effect free. The runner currently
-implements `environment`, `registry`, `database`, and `control_plane_host`. It
-stops before task definitions, ECS services, Control Plane installation and K3s.
+The version 1 configuration remains side-effect free. The runner implements the
+complete minimal path from environment reservation through a conformance-tested
+stateless application.
 
 ## Inputs and stages
 
@@ -29,11 +29,13 @@ The supported `through` values are cumulative:
 3. `database` also requires `network` and `database`;
 4. `control_plane_host` also requires `domain` and `control_plane_host`;
 5. `control_plane` also requires `control_plane`;
-6. `cluster` also requires `cluster`.
+6. `cluster` also requires `cluster`;
+7. `runtime` connects the configured Control Plane and cluster;
+8. `stateless_application` also requires `domain` and runs the application proof.
 
-Sections for known later stages may be supplied early and are validated whenever
-present. `cluster_connection` and application suites are outside the version 1
-setup-stage contract.
+Sections may be supplied early and are validated whenever present. Runtime and
+application settings intentionally reuse the existing sections so the local lab
+does not introduce configuration that the minimal path does not need.
 
 Load and resolve the synthetic example without credentials:
 
@@ -79,7 +81,7 @@ locator immediately after the conditional DynamoDB reservation:
 tools/testing/aws-fargate-k3s-lab.sh setup \
   --config .local/aws-fargate-k3s/config.json \
   --locator-out .local/aws-fargate-k3s/environment.json \
-  --through control_plane_host \
+  --through stateless_application \
   --profile cp-sandbox \
   --apply
 ```
@@ -116,8 +118,9 @@ a stopped local process. It inspects the remote journal and states before contin
 the same operation; it does not implement a distributed takeover. `status` performs
 no remote writes.
 
-Teardown destroys `control_plane_host`, `database`, and `registry` in reverse order,
-then proves the providerless environment state. It preserves Foundation inputs and
+Teardown destroys every environment-owned stage in reverse order, removes runtime
+secrets and temporary Kubernetes edge resources, and then proves the providerless
+environment state. It preserves Foundation inputs and retained S3 evidence, and
 records `closed_at` plus `delete_after`. A state or stage unknown to this executor
 blocks cleanup instead of being ignored. If setup was interrupted after a managed
 stack started, the recorded in-progress stage is included in cleanup even before it
@@ -140,10 +143,25 @@ passed acceptance.
   targets, HTTPS listener, Route 53 alias and `/outputs/control-plane-host`. The TLS
   probe verifies DNS, alias, listener certificate, public subnet routes and hostname
   validation while reporting that no Control Plane service is installed.
+- `control_plane` runs migrations and bootstrap as finite Fargate jobs, then starts
+  one Control Plane and Console task. The Console proxies `/api` over task-local HTTP;
+  public TLS terminates at the environment ALB. Owner credentials exist only as SSM
+  SecureStrings and a transient local password file used by conformance.
+- `cluster` creates one SSM-managed EC2 K3s server without inbound administration.
+  It installs the upstream ECR credential provider and proves two digest pulls with
+  a K3s restart between them.
+- `runtime` adds private Cloud Map discovery and one security-group path for Agent
+  mTLS. It enrolls the Agent with a one-use token, installs the native Molejo chart,
+  attaches the cluster to the workspace and proves recovery after a Control Plane
+  task replacement.
+- `stateless_application` copies the selected immutable Testkit image into the
+  environment ECR repository, exposes the temporary Gateway through an ACM-backed
+  ALB, and requires passing `alpha-core` and `http-publication` reports with cleanup.
 
 After OpenTofu reaches an empty state, teardown also checks the corresponding AWS
-APIs. The checks cover ECR repositories and policy, RDS instance/snapshots/backups,
-temporary probes, secrets and parameters, and the ECS/ALB/IAM/log/DNS resources.
+APIs. The checks cover ECR repositories and policies, RDS instance/snapshots/backups,
+temporary probes, EC2 and volumes, secrets and parameters, service discovery, task
+definitions, and the ECS/ALB/IAM/log/DNS resources.
 
 An AWS run additionally needs OpenTofu 1.12.6, Docker Buildx, Go, and permissions
 for the resources above. The local gates use controlled adapters and require no
@@ -160,9 +178,8 @@ RDS and the Fargate hosting infrastructure have `lifecycle_scope: environment`
 and are removed by the identity-checked environment teardown. Suite fixtures are
 run-owned and do not belong in environment setup.
 
-The implemented outputs are `RegistryOutput`, `DatabaseOutput`, and
-`ControlPlaneHostOutput`; product installation later publishes `ControlPlaneOutput`,
-and K3s later publishes `ClusterOutput`. Every output validates composition,
+The typed outputs are `RegistryOutput`, `DatabaseOutput`, `ControlPlaneHostOutput`,
+`ControlPlaneOutput`, and `ClusterOutput`. Every output validates composition,
 component, environment, account, and region. Secrets are represented only by an
 SSM SecureString name and positive version under the environment namespace.
 
