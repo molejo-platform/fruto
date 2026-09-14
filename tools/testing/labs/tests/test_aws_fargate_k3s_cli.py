@@ -13,6 +13,7 @@ def test_mutating_command_without_apply_fails_before_reading_inputs():
         locator_out=None,
         profile="unused",
         confirm_environment=None,
+        through=None,
         apply=False,
     )
 

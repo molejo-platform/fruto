@@ -1,13 +1,12 @@
 # AWS Fargate + K3s composition
 
-This package contains the contracts and minimal environment lifecycle for the
+This package contains the contracts and local environment lifecycle for the
 `aws-fargate-k3s` test composition. The Control Plane and Console are intended to
 run on ECS Fargate, while application workloads run on a single-server K3s cluster.
 
-The version 1 configuration remains side-effect free. The environment lifecycle
-uses its resolved `environment` stage to reserve an identity, persist records and
-prove an isolated providerless OpenTofu state. Later stages add their own resources
-and teardown; this lifecycle does not provision ECR, RDS, ECS, EC2 or K3s.
+The version 1 configuration remains side-effect free. The runner currently
+implements `environment`, `registry`, `database`, and `control_plane_host`. It
+stops before task definitions, ECS services, Control Plane installation and K3s.
 
 ## Inputs and stages
 
@@ -80,6 +79,7 @@ locator immediately after the conditional DynamoDB reservation:
 tools/testing/aws-fargate-k3s-lab.sh setup \
   --config .local/aws-fargate-k3s/config.json \
   --locator-out .local/aws-fargate-k3s/environment.json \
+  --through control_plane_host \
   --profile cp-sandbox \
   --apply
 ```
@@ -90,6 +90,12 @@ Operate the recorded target without configuration overrides:
 tools/testing/aws-fargate-k3s-lab.sh status \
   --locator .local/aws-fargate-k3s/environment.json \
   --profile cp-sandbox
+
+tools/testing/aws-fargate-k3s-lab.sh advance \
+  --locator .local/aws-fargate-k3s/environment.json \
+  --through database \
+  --profile cp-sandbox \
+  --apply
 
 tools/testing/aws-fargate-k3s-lab.sh resume \
   --locator .local/aws-fargate-k3s/environment.json \
@@ -103,11 +109,45 @@ tools/testing/aws-fargate-k3s-lab.sh teardown \
   --apply
 ```
 
-`resume` is for a stopped local process. It inspects the remote journal and state
-before continuing the same operation; it does not implement a distributed takeover.
-`status` performs no remote writes. Teardown in this milestone accepts only
-`completed_through: environment`, proves that the state has no resources, preserves
-Foundation inputs and records `closed_at` plus `delete_after`.
+`setup` defaults to `environment`; `--through` can select any implemented stage.
+`advance` adds missing stages and, when the requested stage is already complete,
+reapplies and verifies that stage without replacing its resources. `resume` is for
+a stopped local process. It inspects the remote journal and states before continuing
+the same operation; it does not implement a distributed takeover. `status` performs
+no remote writes.
+
+Teardown destroys `control_plane_host`, `database`, and `registry` in reverse order,
+then proves the providerless environment state. It preserves Foundation inputs and
+records `closed_at` plus `delete_after`. A state or stage unknown to this executor
+blocks cleanup instead of being ignored. If setup was interrupted after a managed
+stack started, the recorded in-progress stage is included in cleanup even before it
+passed acceptance.
+
+## Implemented stage boundaries
+
+- `registry` creates four immutable ECR repositories, a repository-scoped pull
+  policy and `/outputs/registry`. The local publisher builds the configured Git
+  revision, pushes and pulls images by digest, uploads `molejoctl` and deterministic
+  chart archives to S3, then writes `artifacts/delivery.json`. Its Docker credentials
+  live only in a temporary `DOCKER_CONFIG`.
+- `database` creates one private Single-AZ RDS PostgreSQL instance, its subnet group,
+  database/probe security groups, a versioned SSM SecureString and `/outputs/database`.
+  A temporary public-subnet EC2 uses SSM, applies the Control Plane migrations from
+  the recorded image, verifies TLS read/write, and is terminated before the stage
+  completes.
+- `control_plane_host` creates an empty ECS cluster, separate execution/task roles,
+  a short-retention log group, task/ALB security groups, an ALB, target group without
+  targets, HTTPS listener, Route 53 alias and `/outputs/control-plane-host`. The TLS
+  probe verifies DNS, alias, listener certificate, public subnet routes and hostname
+  validation while reporting that no Control Plane service is installed.
+
+After OpenTofu reaches an empty state, teardown also checks the corresponding AWS
+APIs. The checks cover ECR repositories and policy, RDS instance/snapshots/backups,
+temporary probes, secrets and parameters, and the ECS/ALB/IAM/log/DNS resources.
+
+An AWS run additionally needs OpenTofu 1.12.6, Docker Buildx, Go, and permissions
+for the resources above. The local gates use controlled adapters and require no
+credentials.
 
 The shared bucket currently has no automatic expiration. A Foundation-owned S3
 Lifecycle policy may later enforce the recorded retention without giving this
@@ -116,12 +156,13 @@ runner authority to change or recursively clean the shared bucket.
 ## Lifecycle and outputs
 
 Foundation resources have `lifecycle_scope: provided` and are preserved. ECR,
-RDS, the Fargate host/service, and the K3s host have `lifecycle_scope: environment`
-and are removed only by a future identity-checked environment teardown. Suite
-fixtures are run-owned and do not belong in environment setup.
+RDS and the Fargate hosting infrastructure have `lifecycle_scope: environment`
+and are removed by the identity-checked environment teardown. Suite fixtures are
+run-owned and do not belong in environment setup.
 
-The four public outputs are `RegistryOutput`, `DatabaseOutput`,
-`ControlPlaneOutput`, and `ClusterOutput`. Every output validates composition,
+The implemented outputs are `RegistryOutput`, `DatabaseOutput`, and
+`ControlPlaneHostOutput`; product installation later publishes `ControlPlaneOutput`,
+and K3s later publishes `ClusterOutput`. Every output validates composition,
 component, environment, account, and region. Secrets are represented only by an
 SSM SecureString name and positive version under the environment namespace.
 

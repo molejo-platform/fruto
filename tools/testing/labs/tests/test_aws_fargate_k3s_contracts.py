@@ -6,8 +6,10 @@ from tools.testing.labs.aws_fargate_k3s import (
     ClusterOutput,
     CompositionConfig,
     ContractError,
+    ControlPlaneHostOutput,
     ControlPlaneOutput,
     DatabaseOutput,
+    DeliveryRecord,
     EnvironmentIdentity,
     EnvironmentLocator,
     RegistryOutput,
@@ -265,6 +267,60 @@ def test_database_output_uses_versioned_environment_secret_reference():
     with pytest.raises(ContractError) as exc_info:
         DatabaseOutput.from_dict(invalid, IDENTITY)
     assert_issue(exc_info, "$.data.database_url_ref.name", "reference_mismatch")
+
+
+def test_delivery_record_requires_immutable_images_and_hashed_artifacts():
+    digest = "sha256:" + "b" * 64
+    images = {
+        role: {
+            "repository": f"molejo-lab/k7m2q/{role}",
+            "reference": f"example.invalid/molejo-lab/k7m2q/{role}@{digest}",
+            "digest": digest,
+        }
+        for role in DeliveryRecord.IMAGE_ROLES
+    }
+    artifacts = {role: artifact_ref() for role in DeliveryRecord.ARTIFACT_ROLES}
+    record = DeliveryRecord.from_dict(
+        {
+            "schema_version": 1,
+            "record_type": "delivery",
+            "composition": "aws-fargate-k3s",
+            "identity": IDENTITY.to_dict(),
+            "source_revision": "a" * 40,
+            "image_platform": "linux/arm64",
+            "images": images,
+            "artifacts": artifacts,
+        },
+        IDENTITY,
+    )
+
+    assert DeliveryRecord.from_dict(record.to_dict(), IDENTITY) == record
+
+    invalid = record.to_dict()
+    invalid["images"]["console_web"]["reference"] = "example.invalid/console:latest"
+    with pytest.raises(ContractError) as exc_info:
+        DeliveryRecord.from_dict(invalid, IDENTITY)
+    assert_issue(exc_info, "$.images.console_web.reference", "reference_mismatch")
+
+
+def test_control_plane_host_output_is_distinct_from_installed_control_plane():
+    data = {
+        "cluster_arn": "arn:aws:ecs:us-east-1:111122223333:cluster/molejo-k7m2q",
+        "execution_role_arn": "arn:aws:iam::111122223333:role/execution",
+        "task_role_arn": "arn:aws:iam::111122223333:role/task",
+        "log_group": "/molejo/labs/k7m2q/control-plane",
+        "alb_arn": "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/app/cp",
+        "alb_dns_name": "internal.example.invalid",
+        "listener_arn": "arn:aws:elasticloadbalancing:us-east-1:111122223333:listener/app/cp",
+        "target_group_arn": "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/cp",
+        "task_security_group_id": "sg-0123456789abcdef0",
+        "hostname": "cp-k7m2q.lab.example.invalid",
+        "container_port": 8080,
+    }
+    output = ControlPlaneHostOutput.from_dict(envelope("control_plane_host", data), IDENTITY)
+
+    assert ControlPlaneHostOutput.from_dict(output.to_dict(), IDENTITY) == output
+    assert "service" not in output.to_dict()["data"]
 
 
 def test_control_plane_and_cluster_outputs_round_trip_with_exact_fields():

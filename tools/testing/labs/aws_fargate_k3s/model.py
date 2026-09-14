@@ -657,6 +657,12 @@ def environment_state_key(state_prefix: str, environment_id: str) -> str:
     return f"{state_prefix}molejo/{environment_id}/environment/terraform.tfstate"
 
 
+def stage_state_key(state_prefix: str, environment_id: str, stage: str) -> str:
+    if stage not in STAGES:
+        raise EnvironmentOperationError("state stage is not supported")
+    return f"{state_prefix}molejo/{environment_id}/{stage}/terraform.tfstate"
+
+
 @dataclass(frozen=True)
 class EnvironmentIdentity:
     environment_id: str
@@ -730,6 +736,15 @@ class EnvironmentLocator:
     def operation_key(self, operation_id: str) -> str:
         return f"tests/molejo/environments/{self.environment_id}/operations/{operation_id}.json"
 
+    @property
+    def delivery_key(self) -> str:
+        return f"tests/molejo/environments/{self.environment_id}/artifacts/delivery.json"
+
+    def evidence_key(self, stage: str) -> str:
+        if stage not in STAGES:
+            raise EnvironmentOperationError("evidence stage is not supported")
+        return f"tests/molejo/environments/{self.environment_id}/checks/{stage}.json"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -788,7 +803,11 @@ class EnvironmentRecord:
         owner = reader.text("owner")
         expires_at = reader.text("expires_at")
         retention = reader.integer("evidence_retention_days", minimum=1, maximum=30)
-        through = _check_literal(reader, "completed_through", "environment")
+        through = reader.text("completed_through")
+        if through and through not in STAGES:
+            issues.append(
+                _issue("$.completed_through", "unsupported_option", "stage is not supported")
+            )
         resolved_config = reader.raw("resolved_config")
         if not isinstance(resolved_config, dict):
             if resolved_config is not None:
@@ -796,8 +815,14 @@ class EnvironmentRecord:
             resolved_config = {}
         config_sha256 = reader.text("config_sha256", pattern=_SHA256_RE)
         state_keys_value = reader.raw("state_keys")
-        state_reader = _Reader(state_keys_value, "$.state_keys", {"environment"}, issues)
-        state_keys = {"environment": state_reader.text("environment")}
+        state_reader = _Reader(state_keys_value, "$.state_keys", set(STAGES), issues)
+        state_keys = {
+            stage: state_reader.text(stage, required=False)
+            for stage in STAGES
+            if stage in state_reader.value
+        }
+        if "environment" not in state_keys:
+            issues.append(_issue("$.state_keys.environment", "missing_field", "field is required"))
         created_at = reader.text("created_at")
         for path, timestamp in (("$.expires_at", expires_at), ("$.created_at", created_at)):
             _validate_utc(timestamp, path, issues)
@@ -812,9 +837,7 @@ class EnvironmentRecord:
                     for issue in exc.issues
                 )
             else:
-                expected_key = environment_state_key(
-                    config.backend.state_prefix, identity.environment_id
-                )
+                required_stages = STAGES[: STAGES.index(through) + 1] if through in STAGES else ()
                 for path, actual, expected in (
                     ("$.identity.account_id", identity.account_id, config.aws.account_id),
                     ("$.identity.region", identity.region, config.aws.region),
@@ -830,14 +853,27 @@ class EnvironmentRecord:
                         issues.append(
                             _issue(path, "reference_mismatch", "record differs from configuration")
                         )
-                if state_keys["environment"] != expected_key:
-                    issues.append(
-                        _issue(
-                            "$.state_keys.environment",
-                            "reference_mismatch",
-                            "state key differs from resolved backend",
+                for stage in required_stages:
+                    if stage not in state_keys:
+                        issues.append(
+                            _issue(
+                                f"$.state_keys.{stage}",
+                                "missing_field",
+                                "state key is required through completed stage",
+                            )
                         )
+                for stage, actual in state_keys.items():
+                    expected_key = stage_state_key(
+                        config.backend.state_prefix, identity.environment_id, stage
                     )
+                    if actual != expected_key:
+                        issues.append(
+                            _issue(
+                                f"$.state_keys.{stage}",
+                                "reference_mismatch",
+                                "state key differs from resolved backend",
+                            )
+                        )
         if expected_locator is not None:
             for path, actual, expected in (
                 (
@@ -1179,6 +1215,155 @@ class RepositoryRef:
 
 
 @dataclass(frozen=True)
+class ImageRef:
+    repository: str
+    reference: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class DeliveryRecord:
+    schema_version: int
+    record_type: str
+    composition: str
+    identity: EnvironmentIdentity
+    source_revision: str
+    image_platform: str
+    images: dict[str, ImageRef]
+    artifacts: dict[str, ArtifactRef]
+
+    IMAGE_ROLES: ClassVar[tuple[str, ...]] = (
+        "platform_operator",
+        "cluster_agent",
+        "control_plane_api",
+        "console_web",
+    )
+    ARTIFACT_ROLES: ClassVar[tuple[str, ...]] = (
+        "molejoctl",
+        "molejo_cluster_chart",
+        "molejo_control_plane_chart",
+    )
+
+    @classmethod
+    def from_dict(
+        cls, value: Any, expected_identity: EnvironmentIdentity | None = None
+    ) -> DeliveryRecord:
+        issues: list[ValidationIssue] = []
+        reader = _Reader(
+            value,
+            "$",
+            {
+                "schema_version",
+                "record_type",
+                "composition",
+                "identity",
+                "source_revision",
+                "image_platform",
+                "images",
+                "artifacts",
+            },
+            issues,
+        )
+        version = _check_version(reader, 1)
+        record_type = _check_literal(reader, "record_type", "delivery")
+        composition = _check_literal(reader, "composition", COMPOSITION)
+        raw_identity = reader.raw("identity")
+        identity_reader = _Reader(
+            raw_identity, "$.identity", {"environment_id", "account_id", "region"}, issues
+        )
+        identity = EnvironmentIdentity(
+            identity_reader.text("environment_id", pattern=_ENVIRONMENT_ID_RE),
+            identity_reader.text("account_id", pattern=_ACCOUNT_RE),
+            identity_reader.text("region", pattern=_REGION_RE),
+        )
+        source_revision = reader.text("source_revision", pattern=re.compile(r"[a-f0-9]{40}"))
+        image_platform = reader.text("image_platform")
+        if image_platform and image_platform not in {"linux/amd64", "linux/arm64"}:
+            issues.append(
+                _issue("$.image_platform", "unsupported_option", "image platform is not supported")
+            )
+        images = _parse_delivery_images(reader.raw("images"), cls.IMAGE_ROLES, issues)
+        artifacts = _parse_delivery_artifacts(reader.raw("artifacts"), cls.ARTIFACT_ROLES, issues)
+        if expected_identity is not None:
+            for name, actual, expected in (
+                ("environment_id", identity.environment_id, expected_identity.environment_id),
+                ("account_id", identity.account_id, expected_identity.account_id),
+                ("region", identity.region, expected_identity.region),
+            ):
+                if actual and actual != expected:
+                    issues.append(
+                        _issue(
+                            f"$.identity.{name}",
+                            "reference_mismatch",
+                            "delivery identity does not match environment",
+                        )
+                    )
+        _raise_if_issues(issues)
+        return cls(
+            version,
+            record_type,
+            composition,
+            identity,
+            source_revision,
+            image_platform,
+            images,
+            artifacts,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "record_type": self.record_type,
+            "composition": self.composition,
+            "identity": self.identity.to_dict(),
+            "source_revision": self.source_revision,
+            "image_platform": self.image_platform,
+            "images": {key: asdict(value) for key, value in self.images.items()},
+            "artifacts": {key: asdict(value) for key, value in self.artifacts.items()},
+        }
+
+
+def _parse_delivery_images(
+    value: Any, roles: tuple[str, ...], issues: list[ValidationIssue]
+) -> dict[str, ImageRef]:
+    reader = _Reader(value, "$.images", set(roles), issues)
+    result: dict[str, ImageRef] = {}
+    for role in roles:
+        path = f"$.images.{role}"
+        if role not in reader.value:
+            issues.append(_issue(path, "missing_field", "image role is required"))
+            continue
+        item = _Reader(reader.value[role], path, {"repository", "reference", "digest"}, issues)
+        digest = item.text("digest", pattern=re.compile(r"sha256:[a-f0-9]{64}"))
+        reference = item.text("reference")
+        if digest and reference and not reference.endswith("@" + digest):
+            issues.append(
+                _issue(
+                    f"{path}.reference", "reference_mismatch", "image reference is not immutable"
+                )
+            )
+        result[role] = ImageRef(item.text("repository"), reference, digest)
+    return result
+
+
+def _parse_delivery_artifacts(
+    value: Any, roles: tuple[str, ...], issues: list[ValidationIssue]
+) -> dict[str, ArtifactRef]:
+    reader = _Reader(value, "$.artifacts", set(roles), issues)
+    result: dict[str, ArtifactRef] = {}
+    for role in roles:
+        path = f"$.artifacts.{role}"
+        if role not in reader.value:
+            issues.append(_issue(path, "missing_field", "artifact role is required"))
+            continue
+        try:
+            result[role] = ArtifactRef.from_dict(reader.value[role], path)
+        except ContractError as exc:
+            issues.extend(exc.issues)
+    return result
+
+
+@dataclass(frozen=True)
 class _OutputEnvelope:
     schema_version: int
     composition: str
@@ -1339,6 +1524,79 @@ class DatabaseOutput(_OutputEnvelope):
             {
                 "database_url_ref": asdict(self.database_url_ref),
                 "ca_bundle_ref": asdict(self.ca_bundle_ref),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class ControlPlaneHostOutput(_OutputEnvelope):
+    cluster_arn: str
+    execution_role_arn: str
+    task_role_arn: str
+    log_group: str
+    alb_arn: str
+    alb_dns_name: str
+    listener_arn: str
+    target_group_arn: str
+    task_security_group_id: str
+    hostname: str
+    container_port: int
+
+    COMPONENT: ClassVar[str] = "control_plane_host"
+    SCHEMA_VERSION: ClassVar[int] = 1
+
+    @classmethod
+    def from_dict(
+        cls, value: Any, expected_identity: EnvironmentIdentity | None = None
+    ) -> ControlPlaneHostOutput:
+        envelope, data = _parse_envelope(
+            value, cls.COMPONENT, cls.SCHEMA_VERSION, expected_identity
+        )
+        issues: list[ValidationIssue] = []
+        fields = {
+            "cluster_arn",
+            "execution_role_arn",
+            "task_role_arn",
+            "log_group",
+            "alb_arn",
+            "alb_dns_name",
+            "listener_arn",
+            "target_group_arn",
+            "task_security_group_id",
+            "hostname",
+            "container_port",
+        }
+        reader = _Reader(data, "$.data", fields, issues)
+        values = (
+            reader.text("cluster_arn"),
+            reader.text("execution_role_arn"),
+            reader.text("task_role_arn"),
+            reader.text("log_group"),
+            reader.text("alb_arn"),
+            reader.text("alb_dns_name"),
+            reader.text("listener_arn"),
+            reader.text("target_group_arn"),
+            reader.text("task_security_group_id", pattern=re.compile(r"sg-[a-f0-9]+")),
+            reader.text("hostname"),
+            reader.integer("container_port", minimum=1, maximum=65535),
+        )
+        _raise_if_issues(issues)
+        return cls(*envelope, *values)
+
+    def to_dict(self) -> dict[str, Any]:
+        return self._envelope_dict(
+            {
+                "cluster_arn": self.cluster_arn,
+                "execution_role_arn": self.execution_role_arn,
+                "task_role_arn": self.task_role_arn,
+                "log_group": self.log_group,
+                "alb_arn": self.alb_arn,
+                "alb_dns_name": self.alb_dns_name,
+                "listener_arn": self.listener_arn,
+                "target_group_arn": self.target_group_arn,
+                "task_security_group_id": self.task_security_group_id,
+                "hostname": self.hostname,
+                "container_port": self.container_port,
             }
         )
 

@@ -36,6 +36,10 @@ class FakeS3:
         self.calls.append(("get_object", kwargs))
         return {"Body": BytesIO(self.body)}
 
+    def head_object(self, **kwargs):
+        self.calls.append(("head_object", kwargs))
+        return {}
+
 
 def store():
     value = object.__new__(AwsEnvironmentStore)
@@ -103,4 +107,18 @@ def test_s3_records_use_conditional_create_and_expected_owner():
     assert created["Body"] == b'{"a":1,"b":2}'
 
     assert value.get_json("records", "environment.json") == {"ok": True}
+    assert value.s3.calls[-1][1]["ExpectedBucketOwner"] == "111122223333"
+
+
+def test_s3_binary_artifacts_are_encrypted_and_owner_fenced():
+    value = store()
+
+    value.put_bytes("records", "artifact.bin", b"artifact", "application/octet-stream")
+    written = value.s3.calls[-1][1]
+    assert written["ServerSideEncryption"] == "AES256"
+    assert written["ExpectedBucketOwner"] == "111122223333"
+
+    value.s3.body = b"artifact"
+    assert value.get_bytes("records", "artifact.bin") == b"artifact"
+    assert value.object_exists("records", "artifact.bin")
     assert value.s3.calls[-1][1]["ExpectedBucketOwner"] == "111122223333"

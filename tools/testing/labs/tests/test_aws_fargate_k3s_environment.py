@@ -27,6 +27,53 @@ def minimal_config():
     )
 
 
+def complete_config():
+    value = minimal_config().to_dict()
+    value.update(
+        registry={"type": "ecr"},
+        artifacts={
+            "source_revision": "a" * 40,
+            "image_platform": "linux/arm64",
+        },
+        network={
+            "vpc_id": "vpc-0123456789abcdef0",
+            "public_subnets": [
+                {
+                    "subnet_id": "subnet-0123456789abcdef0",
+                    "availability_zone": "us-east-1a",
+                },
+                {
+                    "subnet_id": "subnet-0fedcba9876543210",
+                    "availability_zone": "us-east-1b",
+                },
+            ],
+        },
+        database={
+            "postgres_version": "16.4",
+            "instance_class": "db.t4g.micro",
+            "storage_gib": 20,
+            "multi_az": False,
+        },
+        domain={
+            "type": "public_aws",
+            "base_domain": "lab.example.invalid",
+            "hosted_zone_id": "Z0123456789EXAMPLE",
+            "certificate_arn": (
+                "arn:aws:acm:us-east-1:111122223333:"
+                "certificate/00000000-0000-4000-8000-000000000000"
+            ),
+        },
+        control_plane_host={
+            "type": "ecs_fargate",
+            "architecture": "arm64",
+            "cpu": 512,
+            "memory_mib": 1024,
+            "log_retention_days": 7,
+        },
+    )
+    return CompositionConfig.from_dict(value)
+
+
 class FakeStore:
     def __init__(self):
         self.controls = {}
@@ -71,13 +118,16 @@ class FakeStore:
     def put_json(self, bucket, key, value):
         self.objects[(bucket, key)] = deepcopy(value)
         self.writes += 1
-        if self.fail_phase_once == value.get("phase"):
+        if self.fail_phase_once is not None and self.fail_phase_once == value.get("phase"):
             self.fail_phase_once = None
             raise EnvironmentOperationError("injected interruption")
 
     def get_json(self, bucket, key):
         value = self.objects.get((bucket, key))
         return deepcopy(value) if value else None
+
+    def object_exists(self, bucket, key):
+        return (bucket, key) in self.objects
 
 
 class FakeStateFactory:
@@ -124,11 +174,88 @@ class FakeStateFactory:
         return State()
 
 
+class FakeManagedFactory:
+    def __init__(self):
+        self.states = {}
+        self.applies = []
+        self.destroys = []
+        self.fail_after_apply_once = None
+
+    def __call__(self, identity, backend, state_key, stage, values):
+        factory = self
+
+        class Stack:
+            @staticmethod
+            def _proof():
+                return {
+                    "lineage": f"lineage-{stage}",
+                    "serial": 1,
+                    "resource_addresses": [f"aws_test.{stage}"],
+                    "outputs": {
+                        "identity": {
+                            "composition": "aws-fargate-k3s",
+                            "environment_id": identity.environment_id,
+                            "account_id": identity.account_id,
+                            "region": identity.region,
+                            "stage": stage,
+                        },
+                        "values": values,
+                    },
+                }
+
+            def ensure(self):
+                if state_key not in factory.states:
+                    factory.applies.append(stage)
+                    factory.states[state_key] = self._proof()
+                    if factory.fail_after_apply_once == stage:
+                        factory.fail_after_apply_once = None
+                        raise EnvironmentOperationError("injected managed interruption")
+                return factory.states[state_key]
+
+            def destroy(self):
+                factory.destroys.append(stage)
+                proof = deepcopy(factory.states[state_key])
+                proof["resource_addresses"] = []
+                factory.states[state_key] = proof
+                return proof
+
+        return Stack()
+
+
+class FakeStageActions:
+    def __init__(self):
+        self.verified = []
+        self.destroyed = []
+
+    def values(self, stage, record, stage_proofs):
+        return {"stage": stage, "previous": sorted(stage_proofs)}
+
+    def verify(self, stage, record, proof):
+        self.verified.append(stage)
+        return {"stage": stage, "result": "passed"}
+
+    def verify_destroyed(self, stage, record, proof, destroy_proof):
+        self.destroyed.append(stage)
+        return {"stage": stage, "result": "absent"}
+
+
 def manager(store, states, ids):
     values = iter(ids)
     return EnvironmentManager(
         store,
         states,
+        id_generator=lambda: next(values),
+        clock=lambda: "2026-09-14T20:00:00Z",
+    )
+
+
+def stage_manager(store, states, stages, actions, ids):
+    values = iter(ids)
+    return EnvironmentManager(
+        store,
+        states,
+        stage_factory=stages,
+        stage_actions=actions,
         id_generator=lambda: next(values),
         clock=lambda: "2026-09-14T20:00:00Z",
     )
@@ -195,7 +322,7 @@ def test_resume_observes_existing_state_instead_of_applying_twice():
 
 def test_resume_after_observed_state_finishes_the_same_operation():
     store = FakeStore()
-    store.fail_phase_once = "state_observed"
+    store.fail_phase_once = "environment_state_observed"
     states = FakeStateFactory()
     locators = []
     value = manager(store, states, ["aaaaa"])
@@ -222,6 +349,7 @@ def test_status_is_read_only_and_teardown_preserves_other_environments():
     status = manager(store, states, []).status(locators[1])
     assert store.writes == before
     assert status["lifecycle_status"] == "active"
+    assert status["states_present"] == {"environment": False}
 
     snapshots = {
         locator.environment_id: store.get_control(locator.lock_table, locator.control_key)
@@ -244,7 +372,109 @@ def test_teardown_rejects_a_stage_owned_by_a_future_milestone():
     states = FakeStateFactory()
     locator = setup_environment(store, states, ["aaaaa"])
     control = store.controls[("locks", locator.control_key)]
-    control["completed_through"] = "registry"
+    control["completed_through"] = "control_plane"
 
     with pytest.raises(EnvironmentOperationError, match="does not support teardown"):
         manager(store, states, []).teardown(locator)
+
+
+def test_setup_through_control_plane_host_runs_each_owned_stage_once():
+    store = FakeStore()
+    environment_states = FakeStateFactory()
+    stages = FakeManagedFactory()
+    actions = FakeStageActions()
+    locators = []
+    value = stage_manager(store, environment_states, stages, actions, ["aaaaa"])
+
+    locator = value.setup(complete_config(), locators.append, "control_plane_host")
+
+    control = store.get_control("locks", locator.control_key)
+    record = store.get_json("records", locator.record_key)
+    assert control["lifecycle_status"] == "active"
+    assert control["completed_through"] == "control_plane_host"
+    assert record["completed_through"] == "control_plane_host"
+    assert list(record["state_keys"]) == [
+        "environment",
+        "registry",
+        "database",
+        "control_plane_host",
+    ]
+    assert stages.applies == ["registry", "database", "control_plane_host"]
+    assert actions.verified == ["registry", "database", "control_plane_host"]
+
+
+def test_advance_reuses_environment_and_only_applies_missing_stages():
+    store = FakeStore()
+    environment_states = FakeStateFactory()
+    stages = FakeManagedFactory()
+    actions = FakeStageActions()
+    locators = []
+    value = stage_manager(store, environment_states, stages, actions, ["aaaaa"])
+    locator = value.setup(complete_config(), locators.append)
+
+    value.advance(locator, "database")
+
+    assert environment_states.apply_count == 1
+    assert stages.applies == ["registry", "database"]
+    assert store.get_control("locks", locator.control_key)["completed_through"] == "database"
+
+    value.advance(locator, "database")
+    assert stages.applies == ["registry", "database"]
+    assert actions.verified == ["registry", "database", "database"]
+
+
+def test_resume_observes_managed_state_before_finishing_stage():
+    store = FakeStore()
+    environment_states = FakeStateFactory()
+    stages = FakeManagedFactory()
+    stages.fail_after_apply_once = "registry"
+    actions = FakeStageActions()
+    locators = []
+    value = stage_manager(store, environment_states, stages, actions, ["aaaaa"])
+
+    with pytest.raises(EnvironmentOperationError, match="managed interruption"):
+        value.setup(complete_config(), locators.append, "registry")
+
+    value.resume(locators[0])
+    assert stages.applies == ["registry"]
+    assert actions.verified == ["registry"]
+
+
+def test_teardown_after_interrupted_stage_destroys_the_in_progress_stack():
+    store = FakeStore()
+    environment_states = FakeStateFactory()
+    stages = FakeManagedFactory()
+    stages.fail_after_apply_once = "registry"
+    actions = FakeStageActions()
+    locators = []
+    value = stage_manager(store, environment_states, stages, actions, ["aaaaa"])
+
+    with pytest.raises(EnvironmentOperationError, match="managed interruption"):
+        value.setup(complete_config(), locators.append, "registry")
+
+    value.teardown(locators[0])
+
+    control = store.get_control("locks", locators[0].control_key)
+    assert stages.destroys == ["registry"]
+    assert actions.destroyed == ["registry"]
+    assert control["lifecycle_status"] == "closed"
+    assert control["completed_through"] == "environment"
+
+
+def test_teardown_destroys_owned_stages_in_reverse_and_closes_environment():
+    store = FakeStore()
+    environment_states = FakeStateFactory()
+    stages = FakeManagedFactory()
+    actions = FakeStageActions()
+    locators = []
+    value = stage_manager(store, environment_states, stages, actions, ["aaaaa"])
+    locator = value.setup(complete_config(), locators.append, "control_plane_host")
+
+    value.teardown(locator)
+
+    control = store.get_control("locks", locator.control_key)
+    assert stages.destroys == ["control_plane_host", "database", "registry"]
+    assert actions.destroyed == ["control_plane_host", "database", "registry"]
+    assert control["lifecycle_status"] == "closed"
+    assert control["completed_through"] == "environment"
+    assert store.get_json("records", locator.record_key)["completed_through"] == "environment"

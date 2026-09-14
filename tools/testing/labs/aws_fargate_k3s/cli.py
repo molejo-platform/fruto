@@ -17,34 +17,37 @@ from botocore.exceptions import ClientError
 from .aws import AwsEnvironmentStore
 from .environment import EnvironmentManager
 from .model import (
+    STAGES,
     CompositionConfig,
     ContractError,
     EnvironmentLocator,
     EnvironmentOperationError,
     decode_json,
 )
-from .tofu import EnvironmentState
+from .stages import AwsStageActions
+from .tofu import CompositionStack, EnvironmentState
 
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("action", choices=["setup", "status", "resume", "teardown"])
+    result.add_argument("action", choices=["setup", "advance", "status", "resume", "teardown"])
     result.add_argument("--config", type=Path)
     result.add_argument("--locator", type=Path)
     result.add_argument("--locator-out", type=Path)
     result.add_argument("--profile", required=True)
     result.add_argument("--confirm-environment")
+    result.add_argument("--through", choices=STAGES[:4])
     result.add_argument("--apply", action="store_true")
     return result
 
 
 def run(args: argparse.Namespace) -> None:
     os.umask(0o077)
-    mutating = args.action in {"setup", "resume", "teardown"}
+    mutating = args.action in {"setup", "advance", "resume", "teardown"}
     if mutating and not args.apply:
         raise EnvironmentOperationError("mutating commands require --apply")
     if args.action == "setup":
-        if not args.config or not args.locator_out or args.locator:
+        if not args.config or not args.locator_out or args.locator or args.confirm_environment:
             raise EnvironmentOperationError("setup requires --config and --locator-out only")
         if args.locator_out.exists():
             raise EnvironmentOperationError("locator output already exists")
@@ -55,7 +58,11 @@ def run(args: argparse.Namespace) -> None:
             args.profile, config.backend.records_region, config.aws.account_id
         )
         manager = _manager(store, args.profile)
-        locator = manager.setup(config, lambda value: _write_locator(args.locator_out, value))
+        locator = manager.setup(
+            config,
+            lambda value: _write_locator(args.locator_out, value),
+            args.through or "environment",
+        )
         print(json.dumps(locator.to_dict(), indent=2))
         return
     if not args.locator or args.config or args.locator_out:
@@ -65,17 +72,25 @@ def run(args: argparse.Namespace) -> None:
     locator = EnvironmentLocator.from_dict(decode_json(args.locator.read_text()))
     store = AwsEnvironmentStore(args.profile, locator.records_region, locator.expected_account_id)
     manager = _manager(store, args.profile)
+    if args.action == "advance":
+        if not args.through or args.confirm_environment:
+            raise EnvironmentOperationError("advance requires --through only")
+        EnvironmentState.check_version()
+        manager.advance(locator, args.through)
+        return
     if args.action == "status":
-        if args.confirm_environment:
+        if args.confirm_environment or args.through:
             raise EnvironmentOperationError("status does not accept teardown confirmation")
         print(json.dumps(manager.status(locator), indent=2))
         return
     EnvironmentState.check_version()
     if args.action == "resume":
-        if args.confirm_environment:
+        if args.confirm_environment or args.through:
             raise EnvironmentOperationError("resume does not accept teardown confirmation")
         manager.resume(locator)
         return
+    if args.through:
+        raise EnvironmentOperationError("teardown does not accept --through")
     if args.confirm_environment != locator.environment_id:
         raise EnvironmentOperationError("teardown requires the exact environment confirmation")
     manager.teardown(locator)
@@ -92,7 +107,26 @@ def _manager(store: AwsEnvironmentStore, profile: str) -> EnvironmentManager:
             state_key,
         )
 
-    return EnvironmentManager(store, state_factory, operation_guard=_local_operation_guard)
+    def stage_factory(identity, backend, state_key, stage, values):
+        return CompositionStack(
+            profile,
+            identity,
+            backend["records_bucket"],
+            backend["records_region"],
+            backend["lock_table"],
+            state_key,
+            stage,
+            values,
+        )
+
+    actions = AwsStageActions(profile, store.expected_account_id, store)
+    return EnvironmentManager(
+        store,
+        state_factory,
+        stage_factory=stage_factory,
+        stage_actions=actions,
+        operation_guard=_local_operation_guard,
+    )
 
 
 @contextmanager

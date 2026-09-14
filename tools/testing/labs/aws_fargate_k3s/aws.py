@@ -145,6 +145,38 @@ class AwsEnvironmentStore:
             ExpectedBucketOwner=self.expected_account_id,
         )
 
+    def put_bytes(self, bucket: str, key: str, value: bytes, content_type: str) -> None:
+        self.s3.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=value,
+            ContentType=content_type,
+            ServerSideEncryption="AES256",
+            ExpectedBucketOwner=self.expected_account_id,
+        )
+
+    def get_bytes(self, bucket: str, key: str) -> bytes | None:
+        try:
+            response = self.s3.get_object(
+                Bucket=bucket, Key=key, ExpectedBucketOwner=self.expected_account_id
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in {"NoSuchKey", "404"}:
+                return None
+            raise
+        return response["Body"].read()
+
+    def object_exists(self, bucket: str, key: str) -> bool:
+        try:
+            self.s3.head_object(
+                Bucket=bucket, Key=key, ExpectedBucketOwner=self.expected_account_id
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in {"NoSuchKey", "404"}:
+                return False
+            raise
+        return True
+
     def get_json(self, bucket: str, key: str) -> dict[str, Any] | None:
         try:
             response = self.s3.get_object(

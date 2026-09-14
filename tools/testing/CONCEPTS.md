@@ -161,10 +161,10 @@ references. Charts may remain local artifacts. Backups, final snapshots,
 Multi-AZ, EKS, and other strategies are outside this initial disposable scenario
 unless explicitly selected for a later experiment.
 
-This composition, its strategy discriminators, and a shared setup/run/teardown
-interface are **not implemented** by this document. Existing flows remain
-unchanged. The next implementation can introduce this one concrete path without
-migrating all current harnesses or adding every proposed suite.
+This composition now has a concrete local runner through ECR, RDS and the empty
+ECS/ALB Control Plane host. Its strict configuration and lifecycle remain specific
+to `aws-fargate-k3s`; existing harnesses are unchanged, and no generic strategy
+registry or proposed suite is implied by this implementation.
 
 ## Evidence and acceptance vocabulary
 
