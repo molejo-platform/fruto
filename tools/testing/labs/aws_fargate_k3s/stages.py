@@ -1451,6 +1451,8 @@ export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 for attempt in $(seq 1 60); do test -n "$(k3s kubectl get node -o name 2>/dev/null)" && break; sleep 5; done
 test -n "$(k3s kubectl get node -o name)"
 k3s kubectl wait node --all --for=condition=Ready --timeout=300s
+for attempt in $(seq 1 60); do k3s kubectl -n default get serviceaccount default >/dev/null 2>&1 && break; sleep 5; done
+k3s kubectl -n default get serviceaccount default >/dev/null
 k3s kubectl delete pod molejo-ecr-pull --ignore-not-found --wait=true
 k3s ctr images rm '{image}' || true
 k3s kubectl run molejo-ecr-pull --image='{image}' --env=MOLEJO_CONSOLE_API_MODE=local-http --restart=Never
@@ -2171,7 +2173,7 @@ spec:
         externalTrafficPolicy: Local
     ports:
       websecure:
-        port: 443
+        port: 8443
         exposedPort: 443
         nodePort: {edge["node_port"]}
         expose:

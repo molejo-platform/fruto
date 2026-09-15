@@ -308,6 +308,12 @@ def test_http_edge_uses_the_product_gateway_policy_and_minimal_traefik():
     assert values["gateway"] == {"enabled": False}
     assert values["ingressClass"] == {"enabled": False}
     assert values["api"] == {"dashboard": False}
+    assert values["ports"]["websecure"] == {
+        "port": 8443,
+        "exposedPort": 443,
+        "nodePort": 32443,
+        "expose": {"default": True},
+    }
 
     gateway = yaml.safe_load(heredoc(actions.ssm.script, "/tmp/molejo-edge.yaml"))
     for listener in gateway["spec"]["listeners"]:
