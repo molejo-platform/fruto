@@ -71,7 +71,6 @@ func TestConcurrentUserDeactivationPreservesActiveGovernance(t *testing.T) {
 	}
 	var wait sync.WaitGroup
 	for _, user := range []identity.User{first, second} {
-		user := user
 		wait.Add(1)
 		go func() {
 			defer wait.Done()

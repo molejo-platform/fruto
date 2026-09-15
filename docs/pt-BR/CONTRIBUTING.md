@@ -57,6 +57,12 @@ repositório.
 
 `just lint` executa a mesma configuração do `golangci-lint` nos dois módulos
 Go: o módulo do produto na raiz do repositório e o módulo separado em `tools`.
+O baseline obrigatório prioriza correção e ciclo de vida de recursos. Ele também
+exige causas encadeadas em `fmt.Errorf` e rejeita atribuições mortas, cópias
+obsoletas de variáveis de loop, nomes inválidos de erros e saídas que ignoram
+limpezas com `defer`. Comentários de pacote, capitalização de mensagens de erro,
+APIs depreciadas e reescritas `QF` continuam excluídos onde o baseline atual
+ainda possui muitos achados históricos.
 `just script-check` verifica a sintaxe Bash e executa a versão do ShellCheck
 fixada no repositório e validada por checksum. A primeira execução a baixa em
 `MOLEJO_TOOL_CACHE` ou em um cache temporário privado.
@@ -86,6 +92,11 @@ just frontend-check
 just frontend-test
 just frontend-build
 ```
+
+O gate de lint do Console rejeita asserções non-null inseguras, dependências
+incompletas de hooks e callbacks iteráveis que retornam valores por acidente. O
+gate Ruff dos laboratórios amplia as verificações básicas com Bugbear, ordenação
+de imports, simplificações seguras, atualizações de Python e diagnósticos do Ruff.
 
 ## Estratégia de testes
 

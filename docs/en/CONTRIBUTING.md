@@ -56,6 +56,11 @@ worktree unchanged.
 
 `just lint` runs the same `golangci-lint` configuration against both Go modules:
 the product module at the repository root and the separate `tools` module.
+The enforced baseline favors correctness and resource-lifecycle checks. It also
+requires wrapped `fmt.Errorf` causes and rejects dead assignments, obsolete loop
+copies, malformed error names, and exits that bypass deferred cleanup. Package
+comments, error-message capitalization, deprecated APIs, and `QF` rewrites remain
+excluded where the current baseline still has broad historical findings.
 `just script-check` checks Bash syntax and runs the checksum-verified ShellCheck
 version pinned by the repository. The first run downloads it into
 `MOLEJO_TOOL_CACHE` or a private temporary cache.
@@ -84,6 +89,11 @@ just frontend-check
 just frontend-test
 just frontend-build
 ```
+
+The Console lint gate rejects unsafe non-null assertions, incomplete hook
+dependencies, and iterable callbacks that accidentally return values. The lab
+Ruff gate extends its base checks with Bugbear, import ordering, safe
+simplifications, Python upgrades, and Ruff-specific diagnostics.
 
 ## Testing strategy
 

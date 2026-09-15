@@ -27,6 +27,7 @@ export function useRuntimeLogsViewModel(target: AppEnvironment, params: Environm
     limit: 300,
   }));
   const [live, setLive] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: new filters or targets require an empty log store.
   const store = useMemo(() => new RuntimeLogStore(), [filters, target.id]);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const session = useSessionQuery();

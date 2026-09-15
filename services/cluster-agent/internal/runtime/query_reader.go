@@ -90,7 +90,7 @@ func (r *QueryReader) target(ctx context.Context, namespace, runtimeName string)
 		return queryTarget{}, errors.New("AppDeployment is not Molejo-owned")
 	}
 	target := queryTarget{namespace: namespace, runtime: runtimeName, uids: map[types.UID]struct{}{appDeployment.GetUID(): {}}}
-	workloadUID := types.UID("")
+	var workloadUID types.UID
 	podOwnerUIDs := make(map[types.UID]struct{})
 	if deployment, getErr := r.kubernetes.AppsV1().Deployments(namespace).Get(ctx, runtimeName, metav1.GetOptions{}); getErr == nil {
 		if !controlledBy(deployment.OwnerReferences, appDeployment.GetUID()) {

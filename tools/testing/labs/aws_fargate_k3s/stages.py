@@ -1232,7 +1232,7 @@ class AwsStageActions:
                 timeout=300,
             ).stdout.strip()
             if not password_hash.startswith("$argon2id$"):
-                raise EnvironmentOperationError("owner password hash is invalid")
+                raise EnvironmentOperationError("owner password hash is invalid") from None
             self.ssm.put_parameter(
                 Name=hash_name,
                 Description="Molejo lab owner password hash",

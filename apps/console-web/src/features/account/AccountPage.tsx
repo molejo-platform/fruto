@@ -27,9 +27,12 @@ export function AccountPage() {
   const [newPassword, setNewPassword] = useState("");
   useEffect(() => {
     if (user) setDisplayName(user.displayName);
-  }, [user?.displayName]);
+  }, [user]);
   const profile = useMutation({
-    mutationFn: () => updateProfile(user!, displayName),
+    mutationFn: () => {
+      if (!user) throw new Error("Session user is unavailable");
+      return updateProfile(user, displayName);
+    },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["session"] }),
   });
   const password = useMutation({

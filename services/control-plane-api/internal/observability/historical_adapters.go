@@ -356,12 +356,12 @@ func (c *ClickHouseClient) query(ctx context.Context, sql string, params url.Val
 	endpoint.RawQuery = values.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), nil)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	req.SetBasicAuth(c.username, c.password)
 	response, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -452,11 +452,11 @@ func (c *PrometheusQueryAdapter) CheckConformance(ctx context.Context, scope Sco
 	endpoint.RawQuery = values.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return MetricConformanceEvidence{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return MetricConformanceEvidence{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	response, err := c.http.Do(req)
 	if err != nil {
-		return MetricConformanceEvidence{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return MetricConformanceEvidence{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -542,11 +542,11 @@ func (c *PrometheusQueryAdapter) queryRange(ctx context.Context, expression stri
 	endpoint.RawQuery = values.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	response, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {

@@ -6,16 +6,36 @@ run:
 linters:
   default: none
   enable:
+    - bidichk
+    - bodyclose
+    - copyloopvar
+    - durationcheck
     - errcheck
+    - errname
     - errorlint
+    - fatcontext
+    - gocheckcompilerdirectives
+    - gocritic
     - govet
     - importas
     - ineffassign
+    - makezero
+    - mirror
+    - misspell
+    - nilnesserr
     - nolintlint
+    - nosprintfhostport
+    - predeclared
+    - reassign
+    - rowserrcheck
+    - sqlclosecheck
     - staticcheck
+    - wastedassign
   settings:
-    errorlint:
-      errorf: false
+    gocritic:
+      disable-all: true
+      enabled-checks:
+        - exitAfterDefer
     importas:
       no-unaliased: true
       alias:
@@ -36,16 +56,11 @@ linters:
     staticcheck:
       checks:
         - all
-        - "-SA9003"
         - "-SA1019"
         - "-ST1000"
-        - "-ST1003"
         - "-ST1005"
-        - "-ST1016"
         - "-ST1020"
         - "-ST1021"
-        - "-ST1022"
-        - "-ST1023"
         - "-QF*"
   exclusions:
     generated: strict

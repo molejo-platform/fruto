@@ -11,6 +11,7 @@ export function AppShell() {
   const params = useParams({ strict: false });
   const workspaceId = "workspaceId" in params ? params.workspaceId : undefined;
   const pathname = useRouterState({ select: (state) => state.location.pathname });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pathname intentionally retriggers focus after navigation.
   useEffect(() => {
     requestAnimationFrame(() => document.getElementById("main-content")?.focus());
   }, [pathname]);

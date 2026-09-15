@@ -56,6 +56,7 @@ export function WorkspaceProvider({
     [
       preferred.error,
       preferred.isPending,
+      preferredWorkspaceId,
       preferredWorkspaceMissing,
       query.error,
       query.isPending,

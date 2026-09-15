@@ -24,7 +24,7 @@ export function FormErrorSummary({ errors }: { errors: FormError[] }) {
                 href={`#${error.fieldId}`}
                 onClick={(event) => {
                   event.preventDefault();
-                  document.getElementById(error.fieldId!)?.focus();
+                  document.getElementById(error.fieldId ?? "")?.focus();
                 }}
               >
                 {error.message}

@@ -96,7 +96,9 @@ export class RuntimeLogStore {
       discardedCount: discarded,
       receivedCount: this.snapshot.receivedCount + incoming.length,
     };
-    this.listeners.forEach((listener) => listener());
+    this.listeners.forEach((listener) => {
+      listener();
+    });
   }
 
   private cancelFlush() {

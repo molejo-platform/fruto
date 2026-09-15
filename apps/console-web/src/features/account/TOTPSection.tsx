@@ -24,7 +24,10 @@ export function TOTPSection() {
   const [actionError, setActionError] = useState<unknown>();
   const begin = useMutation({ mutationFn: () => beginTOTPEnrollment(password), gcTime: 0 });
   const confirm = useMutation({
-    mutationFn: () => confirmTOTPEnrollment(enrollment!.challengeToken!, code),
+    mutationFn: () => {
+      if (!enrollment) throw new Error("TOTP enrollment is unavailable");
+      return confirmTOTPEnrollment(enrollment.challengeToken, code);
+    },
     gcTime: 0,
   });
   const disable = useMutation({ mutationFn: () => disableTOTP(password), gcTime: 0 });

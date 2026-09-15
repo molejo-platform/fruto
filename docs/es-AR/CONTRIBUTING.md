@@ -60,7 +60,13 @@ worktree.
 
 `just lint` ejecuta la misma configuración de `golangci-lint` sobre los dos
 módulos Go: el módulo del producto en la raíz del repositorio y el módulo
-separado en `tools`. `just script-check` verifica la sintaxis Bash y ejecuta la
+separado en `tools`. El baseline obligatorio prioriza la corrección y el ciclo
+de vida de recursos. También exige causas encadenadas en `fmt.Errorf` y rechaza
+asignaciones muertas, copias obsoletas de variables de bucle, nombres inválidos
+de errores y salidas que omiten limpiezas con `defer`. Los comentarios de
+paquete, la capitalización de mensajes de error, las APIs obsoletas y las
+reescrituras `QF` siguen excluidos donde el baseline actual todavía tiene muchos
+hallazgos históricos. `just script-check` verifica la sintaxis Bash y ejecuta la
 versión de ShellCheck fijada por el repositorio y validada por checksum. La
 primera ejecución la descarga en `MOLEJO_TOOL_CACHE` o en un caché temporal
 privado.
@@ -90,6 +96,12 @@ just frontend-check
 just frontend-test
 just frontend-build
 ```
+
+El control de lint de Console rechaza aserciones non-null inseguras, dependencias
+incompletas de hooks y callbacks iterables que devuelven valores por accidente.
+El control Ruff de los laboratorios amplía las verificaciones básicas con
+Bugbear, orden de imports, simplificaciones seguras, actualizaciones de Python y
+diagnósticos propios de Ruff.
 
 ## Estrategia de pruebas
 

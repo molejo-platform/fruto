@@ -621,7 +621,7 @@ func (s *Store) DeleteWorkspaceAccessGrant(ctx context.Context, workspaceID int6
 }
 
 func workspaceResourceExists(ctx context.Context, tx pgx.Tx, workspaceID int64, resourceType, publicID string) (bool, error) {
-	query := ""
+	var query string
 	switch resourceType {
 	case "Workspace":
 		query = `SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=$1 AND public_id=$2)`

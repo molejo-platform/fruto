@@ -330,7 +330,10 @@ func assertUnavailable(ctx context.Context, client *Client, path, capability str
 	err := client.Get(ctx, path, &response)
 	var status *StatusError
 	if !errors.As(err, &status) || status.Code != http.StatusServiceUnavailable {
-		return fmt.Errorf("%s status=%v, want HTTP 503 NotConfigured", capability, err)
+		if err == nil {
+			return fmt.Errorf("%s status=<nil>, want HTTP 503 NotConfigured", capability)
+		}
+		return fmt.Errorf("%s status=%w, want HTTP 503 NotConfigured", capability, err)
 	}
 	return nil
 }

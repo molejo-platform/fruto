@@ -142,7 +142,9 @@ class RuntimeMetricStream {
 
   private setValue(value: RuntimeMetricsValue) {
     this.value = value;
-    this.listeners.forEach((listener) => listener());
+    this.listeners.forEach((listener) => {
+      listener();
+    });
   }
 }
 

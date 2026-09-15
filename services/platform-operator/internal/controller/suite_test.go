@@ -29,7 +29,7 @@ var (
 	testEnvironment *envtest.Environment
 	testScheme      = runtime.NewScheme()
 	envtestOnce     sync.Once
-	envtestErr      error
+	errEnvtest      error
 )
 
 func TestMain(m *testing.M) {
@@ -71,12 +71,12 @@ func startEnvtest(t *testing.T) {
 	envtestOnce.Do(func() {
 		crdDirectory, err := filepath.Abs("../../../../deploy/crds")
 		if err != nil {
-			envtestErr = fmt.Errorf("resolve CRD directory: %w", err)
+			errEnvtest = fmt.Errorf("resolve CRD directory: %w", err)
 			return
 		}
 		gatewayCRDs, err := gatewayAPICRDs()
 		if err != nil {
-			envtestErr = fmt.Errorf("load pinned Gateway API CRDs: %w", err)
+			errEnvtest = fmt.Errorf("load pinned Gateway API CRDs: %w", err)
 			return
 		}
 		testEnvironment = &envtest.Environment{
@@ -86,16 +86,16 @@ func startEnvtest(t *testing.T) {
 		}
 		testConfig, err = testEnvironment.Start()
 		if err != nil {
-			envtestErr = fmt.Errorf("start envtest: %w", err)
+			errEnvtest = fmt.Errorf("start envtest: %w", err)
 			return
 		}
 		testClient, err = client.New(testConfig, client.Options{Scheme: testScheme})
 		if err != nil {
-			envtestErr = fmt.Errorf("create test client: %w", err)
+			errEnvtest = fmt.Errorf("create test client: %w", err)
 		}
 	})
-	if envtestErr != nil {
-		t.Fatalf("initialize envtest: %v", envtestErr)
+	if errEnvtest != nil {
+		t.Fatalf("initialize envtest: %v", errEnvtest)
 	}
 }
 

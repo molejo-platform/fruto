@@ -24,14 +24,20 @@ export function ProjectOverviewPage() {
   const environments = useQuery(environmentQueries.list(workspaceId, projectId));
   const project = useQuery(projectQueries.detail(workspaceId, projectId));
   const update = useMutation({
-    mutationFn: (name: string) => updateProject(workspaceId, project.data!, { name }),
+    mutationFn: (name: string) => {
+      if (!project.data) throw new Error("Project is unavailable");
+      return updateProject(workspaceId, project.data, { name });
+    },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: projectKeys.detail(workspaceId, projectId) });
       await queryClient.invalidateQueries({ queryKey: projectKeys.list(workspaceId) });
     },
   });
   const archive = useMutation({
-    mutationFn: () => archiveProject(workspaceId, project.data!),
+    mutationFn: () => {
+      if (!project.data) throw new Error("Project is unavailable");
+      return archiveProject(workspaceId, project.data);
+    },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: projectKeys.list(workspaceId) });
       await navigate({ to: "/workspaces/$workspaceId/projects", params: { workspaceId }, replace: true });

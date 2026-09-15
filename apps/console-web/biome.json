@@ -15,16 +15,12 @@
       "complexity": {
         "noImportantStyles": "off"
       },
-      "correctness": {
-        "useExhaustiveDependencies": "off"
-      },
       "style": {
         "noDescendingSpecificity": "off",
-        "noNonNullAssertion": "off"
+        "noNonNullAssertion": "error"
       },
       "suspicious": {
-        "noArrayIndexKey": "off",
-        "useIterableCallbackReturn": "off"
+        "noArrayIndexKey": "off"
       }
     }
   },

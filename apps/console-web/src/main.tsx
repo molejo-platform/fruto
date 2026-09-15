@@ -14,8 +14,10 @@ import "./app/styles.css";
 
 const queryClient = createQueryClient();
 const router = createAppRouter(queryClient);
+const root = document.getElementById("root");
+if (!root) throw new Error("Application root is missing");
 
-createRoot(document.getElementById("root")!).render(
+createRoot(root).render(
   <StrictMode>
     <AppProviders queryClient={queryClient}>
       <RouterProvider router={router} />

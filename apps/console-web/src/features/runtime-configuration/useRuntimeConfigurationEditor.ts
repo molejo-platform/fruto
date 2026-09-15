@@ -48,6 +48,7 @@ export function useRuntimeConfigurationEditor(
     enableBeforeUnload: dirty,
     disabled: !dirty,
   });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new server version refreshes an otherwise equal clean draft.
   useEffect(() => {
     if (!dirty) {
       setBranch(target.branch);

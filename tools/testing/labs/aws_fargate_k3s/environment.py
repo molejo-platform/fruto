@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -542,10 +542,8 @@ class EnvironmentManager:
         self.store.put_json(
             locator.records_bucket, locator.operation_key(operation.operation_id), updated.to_dict()
         )
-        try:
+        with suppress(OSError):
             self.progress(updated.action, updated.environment_id, updated.phase)
-        except OSError:
-            pass
         return updated
 
     def _record_failure(

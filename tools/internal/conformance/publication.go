@@ -560,7 +560,7 @@ func waitHTTPS(ctx context.Context, config PublicationConfig, hostname string, s
 		return !requireMarker || strings.Contains(observed.body, "Molejo Testkit"), nil
 	})
 	if err != nil && lastProbeError != nil {
-		err = fmt.Errorf("%w; last probe failed: %v", err, lastProbeError)
+		err = fmt.Errorf("%w; last probe failed: %w", err, lastProbeError)
 	}
 	return evidence, err
 }
