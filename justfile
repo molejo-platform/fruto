@@ -116,6 +116,7 @@ ci: verify
 
 # Offline checks for disposable AWS infrastructure tooling.
 lab-check:
+    tofu fmt -check -recursive tools/testing/labs/opentofu
     .local/venvs/aws-lab/bin/ruff check tools/testing/labs
     .local/venvs/aws-lab/bin/ruff format --check tools/testing/labs
     UV_CACHE_DIR="$PWD/.local/cache/uv" PYTHONPATH=. .local/venvs/aws-lab/bin/python -m pytest -q tools/testing/labs

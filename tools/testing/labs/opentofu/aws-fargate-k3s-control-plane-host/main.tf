@@ -219,6 +219,7 @@ resource "aws_lb" "control_plane" {
   subnets                    = var.subnet_ids
   enable_deletion_protection = false
   drop_invalid_header_fields = true
+  preserve_host_header       = true
   idle_timeout               = 60
   tags                       = local.tags
 }

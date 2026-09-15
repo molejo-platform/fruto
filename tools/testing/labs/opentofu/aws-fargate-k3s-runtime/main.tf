@@ -19,6 +19,7 @@ variable "region" { type = string }
 variable "environment_id" { type = string }
 variable "vpc_id" { type = string }
 variable "https_listener_arn" { type = string }
+variable "control_plane_hostname" { type = string }
 variable "alb_security_group_id" { type = string }
 variable "task_security_group_id" { type = string }
 variable "cluster_security_group_id" { type = string }
@@ -89,6 +90,12 @@ resource "aws_lb_listener_rule" "agent_enrollment" {
   condition {
     path_pattern {
       values = ["/agent/*"]
+    }
+  }
+
+  condition {
+    host_header {
+      values = [var.control_plane_hostname]
     }
   }
 

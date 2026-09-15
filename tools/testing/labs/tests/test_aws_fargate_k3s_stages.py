@@ -1,26 +1,105 @@
-import gzip
-import io
 import os
-import tarfile
 from types import SimpleNamespace
 
 import pytest
-from tools.testing.labs.aws_fargate_k3s.model import EnvironmentOperationError
+import yaml
+from botocore.exceptions import ClientError
+from tools.testing.labs.aws_fargate_k3s.model import (
+    EnvironmentIdentity,
+    EnvironmentOperationError,
+)
 from tools.testing.labs.aws_fargate_k3s.stages import AwsStageActions
 
+IDENTITY = EnvironmentIdentity("aaaaa", "111122223333", "us-east-1")
 
-def test_chart_archive_is_reproducible_and_contains_chart_root():
-    first = AwsStageActions._archive_chart("deploy/charts/molejo-cluster")
-    second = AwsStageActions._archive_chart("deploy/charts/molejo-cluster")
 
-    assert first == second
-    with (
-        gzip.GzipFile(fileobj=io.BytesIO(first), mode="rb") as contents,
-        tarfile.open(fileobj=contents, mode="r") as archive,
-    ):
-        names = archive.getnames()
-    assert "molejo-cluster/Chart.yaml" in names
-    assert all(name.startswith("molejo-cluster/") for name in names)
+def client_error(code, operation):
+    return ClientError({"Error": {"Code": code, "Message": code}}, operation)
+
+
+def envelope(component, data):
+    return {
+        "schema_version": 1,
+        "composition": "aws-fargate-k3s",
+        "component": component,
+        "environment_id": IDENTITY.environment_id,
+        "account_id": IDENTITY.account_id,
+        "region": IDENTITY.region,
+        "data": data,
+    }
+
+
+def stage_record():
+    return SimpleNamespace(
+        identity=IDENTITY,
+        resolved_config={
+            "backend": {"records_bucket": "records"},
+            "network": {
+                "vpc_id": "vpc-123",
+                "public_subnets": [{"subnet_id": "subnet-123"}],
+            },
+            "domain": {
+                "hosted_zone_id": "Z123",
+                "base_domain": "lab.example.invalid",
+            },
+        },
+    )
+
+
+def stage_proofs():
+    repositories = {
+        role: {
+            "name": role,
+            "uri": f"example.invalid/{role}",
+            "arn": f"arn:aws:ecr:us-east-1:111122223333:repository/{role}",
+        }
+        for role in ("platform_operator", "cluster_agent", "control_plane_api", "console_web")
+    }
+    host = {
+        "cluster_arn": "arn:aws:ecs:us-east-1:111122223333:cluster/control-plane",
+        "execution_role_arn": "arn:aws:iam::111122223333:role/execution",
+        "task_role_arn": "arn:aws:iam::111122223333:role/task",
+        "log_group": "/molejo/labs/aaaaa/control-plane",
+        "alb_arn": "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/app/cp",
+        "alb_dns_name": "cp-alb.example.invalid",
+        "listener_arn": "arn:aws:elasticloadbalancing:us-east-1:111122223333:listener/app/cp",
+        "target_group_arn": "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/cp",
+        "task_security_group_id": "sg-0123456789abcdef0",
+        "hostname": "cp-aaaaa.lab.example.invalid",
+        "container_port": 8080,
+    }
+    return {
+        "registry": {"outputs": {"contract": envelope("registry", {"repositories": repositories})}},
+        "control_plane_host": {"outputs": {"contract": envelope("control_plane_host", host)}},
+        "cluster": {
+            "outputs": {
+                "cluster": {
+                    "instance_id": "i-0123456789abcdef0",
+                    "security_group_id": "sg-0fedcba9876543210",
+                    "role_name": "cluster-role",
+                }
+            }
+        },
+    }
+
+
+def test_stateless_values_reuse_the_control_plane_load_balancer():
+    actions = object.__new__(AwsStageActions)
+    actions._select_region = lambda _region: None
+
+    values = actions.values("stateless_application", stage_record(), stage_proofs())
+
+    assert values["load_balancer_arn"].endswith("loadbalancer/app/cp")
+    assert values["https_listener_arn"].endswith("listener/app/cp")
+    assert "subnet_ids" not in values
+    assert "certificate_arn" not in values
+
+
+def test_stateless_verification_requires_the_owned_routing_topology():
+    actions = object.__new__(AwsStageActions)
+
+    with pytest.raises(EnvironmentOperationError, match="topology proof is incomplete"):
+        actions._verify_stateless_application(stage_record(), {"resource_addresses": []})
 
 
 class ProbeStore:
@@ -107,3 +186,164 @@ def test_private_docker_config_links_only_the_buildx_binary(tmp_path, monkeypatc
     assert link.is_symlink()
     assert link.resolve() == source.resolve()
     assert not (destination / "config.json").exists()
+
+
+class MissingProbeEC2(ProbeEC2):
+    def describe_instances(self, **_kwargs):
+        raise client_error("InvalidInstanceID.NotFound", "DescribeInstances")
+
+
+def test_database_probe_restarts_when_the_journal_instance_is_gone():
+    events = []
+    actions = object.__new__(AwsStageActions)
+    actions.store = ProbeStore(
+        events,
+        {
+            "schema_version": 1,
+            "record_type": "database_probe",
+            "environment_id": "aaaaa",
+            "client_token": "1" * 32,
+            "instance_id": "i-0123456789abcdef0",
+            "status": "cleanup_pending",
+            "updated_at": "2026-09-14T20:00:00Z",
+        },
+    )
+    actions.ec2 = MissingProbeEC2(events)
+
+    instance_id = actions._ensure_probe_instance(
+        stage_record(),
+        {"probe_instance_profile": "profile", "probe_security_group_id": "sg-123"},
+        "ami-123",
+        "t3.micro",
+        "subnet-123",
+    )
+
+    assert instance_id == "i-0123456789abcdef0"
+    assert actions.ec2.tokens != ["1" * 32]
+
+
+class BrokenCleanupEC2:
+    def terminate_instances(self, **_kwargs):
+        raise RuntimeError("cleanup failed")
+
+
+class BrokenStore(ProbeStore):
+    def put_json(self, _bucket, _key, _value):
+        raise OSError("journal failed")
+
+
+def test_database_probe_cleanup_does_not_mask_the_primary_error():
+    actions = object.__new__(AwsStageActions)
+    actions.ec2 = BrokenCleanupEC2()
+    actions.store = BrokenStore([])
+    primary = RuntimeError("primary failure")
+
+    def fail_with_cleanup():
+        try:
+            raise primary
+        finally:
+            actions._terminate_probe(stage_record(), "i-0123456789abcdef0", primary)
+
+    with pytest.raises(RuntimeError) as error:
+        fail_with_cleanup()
+
+    assert error.value is primary
+
+
+class AbsentStatelessECR:
+    def describe_repositories(self, **_kwargs):
+        raise client_error("RepositoryNotFoundException", "DescribeRepositories")
+
+
+class PreservedALB:
+    def describe_load_balancers(self, **_kwargs):
+        return {"LoadBalancers": [{"LoadBalancerArn": "shared"}]}
+
+    def describe_rules(self, **_kwargs):
+        raise client_error("RuleNotFound", "DescribeRules")
+
+    def describe_target_groups(self, **_kwargs):
+        raise client_error("TargetGroupNotFound", "DescribeTargetGroups")
+
+
+class AbsentSecurityGroupRules:
+    def describe_security_group_rules(self, **_kwargs):
+        raise client_error("InvalidSecurityGroupRuleId.NotFound", "DescribeSecurityGroupRules")
+
+
+class AbsentDNS:
+    def list_resource_record_sets(self, **_kwargs):
+        return {"ResourceRecordSets": []}
+
+
+class CapturingSSM:
+    def send_command(self, **kwargs):
+        self.script = kwargs["Parameters"]["commands"][0]
+        return {"Command": {"CommandId": "command"}}
+
+
+def heredoc(script, path):
+    marker = f"cat >{path} <<'EOF'\n"
+    return script.split(marker, 1)[1].split("\nEOF\n", 1)[0]
+
+
+def test_http_edge_uses_the_product_gateway_policy_and_minimal_traefik():
+    actions = object.__new__(AwsStageActions)
+    actions.ssm = CapturingSSM()
+    actions._wait_command = lambda _command_id, _instance_id: None
+
+    actions._prepare_http_edge(
+        stage_record(),
+        "i-0123456789abcdef0",
+        {"exact_hostname": "testkit-aaaaa.lab.example.invalid", "node_port": 32443},
+    )
+
+    chart = yaml.safe_load(heredoc(actions.ssm.script, "/tmp/traefik-chart.yaml"))
+    values = yaml.safe_load(chart["spec"]["valuesContent"])
+    assert values["providers"] == {
+        "kubernetesGateway": {"enabled": True, "experimentalChannel": False},
+        "kubernetesIngress": {"enabled": False},
+        "kubernetesCRD": {"enabled": False},
+    }
+    assert values["gateway"] == {"enabled": False}
+    assert values["ingressClass"] == {"enabled": False}
+    assert values["api"] == {"dashboard": False}
+
+    gateway = yaml.safe_load(heredoc(actions.ssm.script, "/tmp/molejo-edge.yaml"))
+    for listener in gateway["spec"]["listeners"]:
+        routes = listener["allowedRoutes"]
+        assert routes["kinds"] == [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute"}]
+        assert routes["namespaces"] == {
+            "from": "Selector",
+            "selector": {"matchLabels": {"platform.molejo.dev/http-publication": "enabled"}},
+        }
+    assert "trap 'rm -f /tmp/edge.key /tmp/edge.crt' EXIT" in actions.ssm.script
+
+
+def test_stateless_teardown_preserves_the_shared_alb_and_removes_owned_routing():
+    actions = object.__new__(AwsStageActions)
+    actions._select_region = lambda _region: None
+    actions.ecr = AbsentStatelessECR()
+    actions.elbv2 = PreservedALB()
+    actions.ec2 = AbsentSecurityGroupRules()
+    actions.route53 = AbsentDNS()
+    edge = {
+        "load_balancer_arn": "shared",
+        "listener_rule_arn": "rule",
+        "target_group_arn": "target",
+        "alb_to_k3s_rule_id": "sgr-egress",
+        "k3s_from_alb_rule_id": "sgr-ingress",
+    }
+
+    result = actions.verify_destroyed(
+        "stateless_application",
+        stage_record(),
+        {"outputs": {"edge": edge}},
+        {"resource_addresses": []},
+    )
+
+    assert result == {
+        "edge_routing_absent": True,
+        "shared_load_balancer_preserved": True,
+        "testkit_repository_absent": True,
+    }

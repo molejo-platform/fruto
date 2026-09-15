@@ -12,9 +12,9 @@ func main() {
 	mux.HandleFunc("/healthz", ready)
 	mux.HandleFunc("/readyz", ready)
 	mux.HandleFunc("/", func(writer http.ResponseWriter, request *http.Request) {
-		log.Printf("molejo-conformance request method=%s path=%s", request.Method, request.URL.Path)
+		log.Printf("http.request.completed method=%s path=%s", request.Method, request.URL.Path)
 		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = fmt.Fprintln(writer, "molejo conformance")
+		_, _ = fmt.Fprintln(writer, "Molejo Testkit")
 	})
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -28,7 +28,8 @@ func main() {
 	log.Fatal(server.ListenAndServe())
 }
 
-func ready(writer http.ResponseWriter, _ *http.Request) {
+func ready(writer http.ResponseWriter, request *http.Request) {
+	log.Printf("http.request.completed method=%s path=%s", request.Method, request.URL.Path)
 	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprintln(writer, "ok")
 }

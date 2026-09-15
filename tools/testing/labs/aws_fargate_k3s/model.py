@@ -30,6 +30,8 @@ STAGES = (
 _ACCOUNT_RE = re.compile(r"\d{12}")
 _ENVIRONMENT_ID_RE = re.compile(r"[a-z2-7]{5}")
 _REGION_RE = re.compile(r"[a-z]{2}(?:-gov)?-[a-z]+-\d")
+_S3_BUCKET_RE = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_DYNAMODB_TABLE_RE = re.compile(r"[A-Za-z0-9_.-]{3,255}")
 _SHA256_RE = re.compile(r"[a-f0-9]{64}")
 _SECRET_KEYS = {"password", "secret", "token", "database_url", "private_key"}
 
@@ -477,9 +479,9 @@ def _parse_backend(value: Any, path: str, issues: list[ValidationIssue]) -> Back
             )
         )
     return BackendConfig(
-        records_bucket=reader.text("records_bucket"),
+        records_bucket=reader.text("records_bucket", pattern=_S3_BUCKET_RE),
         records_region=reader.text("records_region", pattern=_REGION_RE),
-        lock_table=reader.text("lock_table"),
+        lock_table=reader.text("lock_table", pattern=_DYNAMODB_TABLE_RE),
         state_prefix=state_prefix,
     )
 
@@ -492,13 +494,7 @@ def _parse_registry(value: Any, path: str, issues: list[ValidationIssue]) -> Reg
 def _parse_artifacts(value: Any, path: str, issues: list[ValidationIssue]) -> ArtifactsConfig:
     reader = _Reader(value, path, {"source_revision", "image_platform"}, issues)
     revision = reader.text("source_revision", pattern=re.compile(r"[a-f0-9]{40}"))
-    platform = reader.text("image_platform")
-    if platform and platform not in {"linux/amd64", "linux/arm64"}:
-        issues.append(
-            _issue(
-                f"{path}.image_platform", "unsupported_option", "image platform is not supported"
-            )
-        )
+    platform = _check_literal(reader, "image_platform", "linux/arm64", option=True)
     return ArtifactsConfig(source_revision=revision, image_platform=platform)
 
 
@@ -580,16 +576,12 @@ def _parse_host(value: Any, path: str, issues: list[ValidationIssue]) -> Control
     reader = _Reader(
         value, path, {"type", "architecture", "cpu", "memory_mib", "log_retention_days"}, issues
     )
-    architecture = reader.text("architecture")
-    if architecture and architecture not in {"amd64", "arm64"}:
-        issues.append(
-            _issue(f"{path}.architecture", "unsupported_option", "architecture is not supported")
-        )
+    architecture = _check_literal(reader, "architecture", "arm64", option=True)
     return ControlPlaneHostConfig(
         type=_check_literal(reader, "type", "ecs_fargate", option=True),
         architecture=architecture,
-        cpu=reader.integer("cpu", minimum=256, maximum=4096),
-        memory_mib=reader.integer("memory_mib", minimum=512, maximum=30720),
+        cpu=reader.integer("cpu", minimum=512, maximum=512),
+        memory_mib=reader.integer("memory_mib", minimum=1024, maximum=1024),
         log_retention_days=reader.integer("log_retention_days", minimum=1, maximum=30),
     )
 
@@ -617,17 +609,13 @@ def _parse_cluster(value: Any, path: str, issues: list[ValidationIssue]) -> Clus
         },
         issues,
     )
-    architecture = reader.text("architecture")
-    if architecture and architecture not in {"amd64", "arm64"}:
-        issues.append(
-            _issue(f"{path}.architecture", "unsupported_option", "architecture is not supported")
-        )
+    architecture = _check_literal(reader, "architecture", "arm64", option=True)
     return ClusterConfig(
         type=_check_literal(reader, "type", "ec2_k3s", option=True),
         ami_id=reader.text("ami_id", pattern=re.compile(r"ami-[a-f0-9]+")),
         architecture=architecture,
-        instance_type=reader.text("instance_type"),
-        root_disk_gib=reader.integer("root_disk_gib", minimum=16, maximum=32),
+        instance_type=_check_literal(reader, "instance_type", "t4g.small", option=True),
+        root_disk_gib=reader.integer("root_disk_gib", minimum=20, maximum=20),
         k3s_version=reader.text("k3s_version", pattern=re.compile(r"v1\.\d+\.\d+\+k3s\d+")),
         credential_provider_version=reader.text(
             "credential_provider_version", pattern=re.compile(r"v\d+\.\d+\.\d+")
@@ -1062,7 +1050,7 @@ _LIFECYCLE = (
         "database",
         "provided",
         "foundation",
-        ("database", "control_plane", "cluster"),
+        ("database", "control_plane_host", "cluster", "runtime", "stateless_application"),
         "preserve",
     ),
     LifecycleEntry(
@@ -1070,7 +1058,7 @@ _LIFECYCLE = (
         "database",
         "provided",
         "foundation",
-        ("database", "control_plane", "cluster"),
+        ("database", "control_plane_host", "control_plane", "cluster"),
         "preserve",
     ),
     LifecycleEntry(
@@ -1087,7 +1075,7 @@ _LIFECYCLE = (
         "control_plane_host",
         "provided",
         "foundation",
-        ("control_plane_host",),
+        ("control_plane_host", "stateless_application"),
         "preserve",
     ),
     LifecycleEntry(
@@ -1095,7 +1083,7 @@ _LIFECYCLE = (
         "control_plane_host",
         "provided",
         "foundation",
-        ("control_plane_host",),
+        ("control_plane_host", "stateless_application"),
         "preserve",
     ),
     LifecycleEntry(
@@ -1103,7 +1091,7 @@ _LIFECYCLE = (
         "control_plane_host",
         "environment",
         "control_plane_host",
-        ("control_plane",),
+        ("control_plane", "runtime", "stateless_application"),
         "delete",
     ),
     LifecycleEntry(
@@ -1111,7 +1099,7 @@ _LIFECYCLE = (
         "control_plane",
         "environment",
         "control_plane",
-        ("molejoctl", "console", "cluster_agent"),
+        ("molejoctl", "console", "cluster_agent", "stateless_application"),
         "delete",
     ),
     LifecycleEntry(
@@ -1119,7 +1107,7 @@ _LIFECYCLE = (
         "cluster",
         "environment",
         "cluster",
-        ("installer", "substrate_checks"),
+        ("installer", "substrate_checks", "runtime", "stateless_application"),
         "delete",
     ),
     LifecycleEntry(
@@ -1127,7 +1115,7 @@ _LIFECYCLE = (
         "runtime",
         "environment",
         "runtime",
-        ("control_plane", "cluster_agent"),
+        ("control_plane", "cluster_agent", "stateless_application"),
         "delete",
     ),
     LifecycleEntry(

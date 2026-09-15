@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import base64
-import gzip
 import hashlib
 import http.cookiejar
-import io
 import json
 import os
 import re
@@ -15,7 +13,7 @@ import shutil
 import socket
 import ssl
 import subprocess
-import tarfile
+import sys
 import tempfile
 import time
 import urllib.error
@@ -95,7 +93,6 @@ class AwsStageActions:
         registry = RegistryOutput.from_dict(
             self._contract(stage_proofs, "registry"), record.identity
         )
-        repository_arns = [repository.arn for repository in registry.repositories.values()]
         network = config["network"]
         if stage == "database":
             database = config["database"]
@@ -111,7 +108,7 @@ class AwsStageActions:
                 "ca_bundle_sha256": ca["sha256"],
                 "records_bucket": config["backend"]["records_bucket"],
                 "ca_bundle_key": ca["key"],
-                "registry_repository_arns": repository_arns,
+                "registry_repository_arns": [registry.repositories["control_plane_api"].arn],
             }
         if stage == "control_plane_host":
             database = self._database_infra(stage_proofs, record.identity)
@@ -125,7 +122,9 @@ class AwsStageActions:
                 "base_domain": domain["base_domain"],
                 "certificate_arn": domain["certificate_arn"],
                 "log_retention_days": host["log_retention_days"],
-                "registry_repository_arns": repository_arns,
+                "registry_repository_arns": [
+                    registry.repositories[role].arn for role in ("control_plane_api", "console_web")
+                ],
                 "database_security_group_id": database["database_security_group_id"],
                 "database_secret_name": database["secret_name"],
             }
@@ -193,6 +192,7 @@ class AwsStageActions:
                 **values,
                 "vpc_id": network["vpc_id"],
                 "https_listener_arn": host.listener_arn,
+                "control_plane_hostname": host.hostname,
                 "alb_security_group_id": self.elbv2.describe_load_balancers(
                     LoadBalancerArns=[host.alb_arn]
                 )["LoadBalancers"][0]["SecurityGroups"][0],
@@ -204,6 +204,9 @@ class AwsStageActions:
                 "artifact_keys": artifact_keys,
             }
         if stage == "stateless_application":
+            host = ControlPlaneHostOutput.from_dict(
+                self._contract(stage_proofs, "control_plane_host"), record.identity
+            )
             cluster = stage_proofs.get("cluster", {}).get("outputs", {}).get("cluster", {})
             if not isinstance(cluster, dict):
                 raise EnvironmentOperationError("cluster proof is missing")
@@ -211,10 +214,10 @@ class AwsStageActions:
             return {
                 **values,
                 "vpc_id": network["vpc_id"],
-                "subnet_ids": [subnet["subnet_id"] for subnet in network["public_subnets"]],
                 "hosted_zone_id": domain["hosted_zone_id"],
                 "base_domain": domain["base_domain"],
-                "certificate_arn": domain["certificate_arn"],
+                "load_balancer_arn": host.alb_arn,
+                "https_listener_arn": host.listener_arn,
                 "cluster_instance_id": cluster["instance_id"],
                 "cluster_security_group_id": cluster["security_group_id"],
                 "node_role_name": cluster["role_name"],
@@ -485,11 +488,23 @@ class AwsStageActions:
             if proof:
                 edge = proof.get("outputs", {}).get("edge", {})
                 if edge.get("load_balancer_arn"):
-                    self._require_load_balancer_absent(edge["load_balancer_arn"])
+                    try:
+                        self.elbv2.describe_load_balancers(
+                            LoadBalancerArns=[edge["load_balancer_arn"]]
+                        )
+                    except ClientError as exc:
+                        if exc.response["Error"]["Code"] == "LoadBalancerNotFound":
+                            raise EnvironmentOperationError(
+                                "stateless teardown removed the shared load balancer"
+                            ) from exc
+                        raise
+                if edge.get("listener_rule_arn"):
+                    self._require_listener_rule_absent(edge["listener_rule_arn"])
                 if edge.get("target_group_arn"):
                     self._require_target_group_absent(edge["target_group_arn"])
-                if edge.get("alb_security_group"):
-                    self._require_security_group_absent(edge["alb_security_group"])
+                for key in ("alb_to_k3s_rule_id", "k3s_from_alb_rule_id"):
+                    if edge.get(key):
+                        self._require_security_group_rule_absent(edge[key])
             for hostname in (
                 f"testkit-{record.identity.environment_id}.",
                 f"pool-{record.identity.environment_id}.",
@@ -503,7 +518,11 @@ class AwsStageActions:
                 )["ResourceRecordSets"]
                 if record_sets and record_sets[0]["Name"].rstrip(".") == fqdn:
                     raise EnvironmentOperationError("stateless teardown left a DNS record")
-            return {"edge_absent": True, "testkit_repository_absent": True}
+            return {
+                "edge_routing_absent": True,
+                "shared_load_balancer_preserved": bool(proof),
+                "testkit_repository_absent": True,
+            }
         if stage == "control_plane_host":
             hostname = f"cp-{record.identity.environment_id}.{record.resolved_config['domain']['base_domain']}"
             record_sets = self.route53.list_resource_record_sets(
@@ -663,7 +682,25 @@ class AwsStageActions:
             if exc.response["Error"]["Code"] != "TargetGroupNotFound":
                 raise
         else:
-            raise EnvironmentOperationError("control plane host teardown left its target group")
+            raise EnvironmentOperationError("stage teardown left a target group")
+
+    def _require_listener_rule_absent(self, arn: str) -> None:
+        try:
+            self.elbv2.describe_rules(RuleArns=[arn])
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "RuleNotFound":
+                raise
+        else:
+            raise EnvironmentOperationError("stage teardown left a listener rule")
+
+    def _require_security_group_rule_absent(self, rule_id: str) -> None:
+        try:
+            self.ec2.describe_security_group_rules(SecurityGroupRuleIds=[rule_id])
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "InvalidSecurityGroupRuleId.NotFound":
+                raise
+        else:
+            raise EnvironmentOperationError("stage teardown left a security group rule")
 
     def _require_log_group_absent(self, name: str) -> None:
         groups = self.logs.describe_log_groups(logGroupNamePrefix=name, limit=1).get(
@@ -1065,28 +1102,6 @@ class AwsStageActions:
             self.store.put_bytes(bucket, key, contents, "application/octet-stream")
             result[role] = ArtifactRef(f"s3://{bucket}/{key}", hashlib.sha256(contents).hexdigest())
         return result
-
-    @staticmethod
-    def _archive_chart(relative: str) -> bytes:
-        root = ROOT / relative
-        buffer = io.BytesIO()
-        with (
-            gzip.GzipFile(fileobj=buffer, mode="wb", mtime=0) as compressed,
-            tarfile.open(fileobj=compressed, mode="w") as archive,
-        ):
-            for path in sorted(root.rglob("*")):
-                if not path.is_file():
-                    continue
-                name = f"{root.name}/{path.relative_to(root)}"
-                info = archive.gettarinfo(str(path), arcname=name)
-                info.mtime = 0
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                with path.open("rb") as stream:
-                    archive.addfile(info, stream)
-        return buffer.getvalue()
 
     @staticmethod
     def _owner_password_parameter(record: EnvironmentRecord) -> str:
@@ -2128,16 +2143,46 @@ spec:
   targetNamespace: traefik
   createNamespace: true
   valuesContent: |-
+    deployment:
+      replicas: 1
     providers:
       kubernetesGateway:
         enabled: true
+        experimentalChannel: false
+      kubernetesIngress:
+        enabled: false
+      kubernetesCRD:
+        enabled: false
+    gateway:
+      enabled: false
+    gatewayClass:
+      enabled: true
+      name: traefik
+    ingressClass:
+      enabled: false
+    ingressRoute:
+      dashboard:
+        enabled: false
+    api:
+      dashboard: false
     service:
-      type: NodePort
+      spec:
+        type: NodePort
+        externalTrafficPolicy: Local
     ports:
       websecure:
+        port: 443
+        exposedPort: 443
         nodePort: {edge["node_port"]}
         expose:
           default: true
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
 EOF
 k3s kubectl apply -f /tmp/traefik-chart.yaml
 for attempt in $(seq 1 60); do k3s kubectl get namespace traefik >/dev/null 2>&1 && break; sleep 2; done
@@ -2146,8 +2191,11 @@ for attempt in $(seq 1 150); do k3s kubectl -n traefik get deployment traefik >/
 k3s kubectl -n traefik get deployment traefik >/dev/null
 k3s kubectl -n traefik rollout status deployment/traefik --timeout=300s
 k3s kubectl create namespace publication-edge --dry-run=client -o yaml | k3s kubectl apply -f -
+trap 'rm -f /tmp/edge.key /tmp/edge.crt' EXIT
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -sha256 -subj '/CN={exact}' -addext 'subjectAltName=DNS:{exact},DNS:{wildcard}' -keyout /tmp/edge.key -out /tmp/edge.crt >/dev/null 2>&1
 k3s kubectl -n publication-edge create secret tls edge-tls --cert=/tmp/edge.crt --key=/tmp/edge.key --dry-run=client -o yaml | k3s kubectl apply -f -
+rm -f /tmp/edge.key /tmp/edge.crt
+trap - EXIT
 cat >/tmp/molejo-edge.yaml <<'EOF'
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -2165,7 +2213,14 @@ spec:
         mode: Terminate
         certificateRefs: [{{kind: Secret, name: edge-tls}}]
       allowedRoutes:
-        namespaces: {{from: All}}
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              platform.molejo.dev/http-publication: enabled
     - name: pool
       protocol: HTTPS
       port: 8443
@@ -2174,7 +2229,14 @@ spec:
         mode: Terminate
         certificateRefs: [{{kind: Secret, name: edge-tls}}]
       allowedRoutes:
-        namespaces: {{from: All}}
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              platform.molejo.dev/http-publication: enabled
 EOF
 k3s kubectl apply -f /tmp/molejo-edge.yaml
 k3s kubectl -n publication-edge wait gateway/external --for=condition=Programmed --timeout=300s
@@ -2358,17 +2420,59 @@ rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molej
     def _verify_stateless_application(
         self, record: EnvironmentRecord, proof: dict[str, Any]
     ) -> dict[str, Any]:
+        required_addresses = {
+            "data.aws_lb.control_plane",
+            "aws_ecr_repository.testkit",
+            "aws_iam_role_policy.testkit_pull",
+            "aws_vpc_security_group_egress_rule.to_k3s",
+            "aws_vpc_security_group_ingress_rule.from_alb",
+            "aws_lb_target_group.edge",
+            "aws_lb_target_group_attachment.edge",
+            "aws_lb_listener_rule.edge",
+            "aws_route53_record.exact",
+            "aws_route53_record.pool",
+        }
+        if not required_addresses.issubset(set(proof.get("resource_addresses", []))):
+            raise EnvironmentOperationError("stateless edge topology proof is incomplete")
         edge = proof.get("outputs", {}).get("edge", {})
         if not isinstance(edge, dict) or not {
             "load_balancer_arn",
             "load_balancer_dns",
+            "listener_rule_arn",
             "target_group_arn",
+            "alb_to_k3s_rule_id",
+            "k3s_from_alb_rule_id",
             "exact_hostname",
             "pool_hostname",
             "node_port",
             "testkit_repository",
         }.issubset(edge):
             raise EnvironmentOperationError("stateless edge output is incomplete")
+        host = ControlPlaneHostOutput.from_dict(
+            self._control_plane_host_contract(record), record.identity
+        )
+        if (
+            edge["load_balancer_arn"] != host.alb_arn
+            or edge["load_balancer_dns"] != host.alb_dns_name
+        ):
+            raise EnvironmentOperationError("stateless edge does not reuse the control plane ALB")
+        listener_rule = self.elbv2.describe_rules(RuleArns=[edge["listener_rule_arn"]])["Rules"][0]
+        forwarded = [
+            action.get("TargetGroupArn")
+            for action in listener_rule.get("Actions", [])
+            if action.get("Type") == "forward"
+        ]
+        host_values = {
+            value
+            for condition in listener_rule.get("Conditions", [])
+            if condition.get("Field") == "host-header"
+            for value in condition.get("Values", [])
+        }
+        if forwarded != [edge["target_group_arn"]] or host_values != {
+            edge["exact_hostname"],
+            edge["pool_hostname"],
+        }:
+            raise EnvironmentOperationError("stateless edge listener rule differs from topology")
         cluster_contract = ClusterOutput.from_dict(
             json.loads(
                 self.ssm.get_parameter(
@@ -2418,7 +2522,10 @@ rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molej
             "alpha_core": alpha,
             "http_publication": publication,
             "withdrawal_and_fixture_cleanup": True,
-            "edge_lifecycle": "environment-owned-temporary",
+            "edge_lifecycle": {
+                "load_balancer": "control_plane_host",
+                "routing": "stateless_application",
+            },
         }
 
     def _verify_database(
@@ -2534,9 +2641,14 @@ rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molej
         if journal and journal.get("status") in {"starting", "running", "cleanup_pending"}:
             instance_id = journal.get("instance_id")
             if instance_id:
-                state = self.ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0][
-                    "Instances"
-                ][0]["State"]["Name"]
+                try:
+                    state = self.ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][
+                        0
+                    ]["Instances"][0]["State"]["Name"]
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "InvalidInstanceID.NotFound":
+                        raise
+                    state = "terminated"
                 if state not in {"shutting-down", "terminated"}:
                     return instance_id
                 journal = None
@@ -2602,17 +2714,23 @@ rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molej
         instance_id: str,
         primary_error: BaseException | None,
     ) -> None:
+        cleanup_error: BaseException | None = None
         try:
             self.ec2.terminate_instances(InstanceIds=[instance_id])
             self.ec2.get_waiter("instance_terminated").wait(
                 InstanceIds=[instance_id], WaiterConfig={"Delay": 5, "MaxAttempts": 60}
             )
+            status = "terminated"
+        except BaseException:  # noqa: BLE001 - preserve an active interruption or failure
+            cleanup_error = sys.exception()
+            status = "cleanup_pending"
+        try:
+            self._write_probe_status(record, instance_id, status)
         except BaseException:
-            self._write_probe_status(record, instance_id, "cleanup_pending")
-            if primary_error is None:
+            if primary_error is None and cleanup_error is None:
                 raise
-        else:
-            self._write_probe_status(record, instance_id, "terminated")
+        if primary_error is None and cleanup_error is not None:
+            raise cleanup_error
 
     def _write_probe_status(self, record: EnvironmentRecord, instance_id: str, status: str) -> None:
         bucket = record.resolved_config["backend"]["records_bucket"]

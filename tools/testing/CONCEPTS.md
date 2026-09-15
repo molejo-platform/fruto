@@ -150,21 +150,25 @@ composition name unless the provider is itself part of the guarantee, as with
 CloudWatch. A stateless application suite can target multiple environments only
 after its prerequisites and each supported combination are verified.
 
-## Proposed environment composition
+## Implemented environment composition
 
-Candidate name: **aws-fargate-k3s**. Alternative: **m01-aws**, which communicates
-the roadmap milestone but is less descriptive outside planning documents.
+The selected name is **aws-fargate-k3s**. The earlier alternative `m01-aws`
+communicated the roadmap milestone but was less descriptive outside planning.
 
-The proposed path uses environment-owned ECR repositories, CP/Console on Fargate, minimal
-Single-AZ RDS, and EC2/K3s; it consumes existing Route 53 and certificate
+The implemented path uses environment-owned ECR repositories, CP/Console on Fargate,
+minimal Single-AZ RDS, and EC2/K3s; it consumes existing Route 53 and certificate
 references. Charts may remain local artifacts. Backups, final snapshots,
 Multi-AZ, EKS, and other strategies are outside this initial disposable scenario
 unless explicitly selected for a later experiment.
 
-This composition now has a concrete local runner through ECR, RDS and the empty
-ECS/ALB Control Plane host. Its strict configuration and lifecycle remain specific
-to `aws-fargate-k3s`; existing harnesses are unchanged, and no generic strategy
-registry or proposed suite is implied by this implementation.
+The concrete local runner now covers the complete M1-M9 path: ECR delivery, RDS,
+CP/Console on Fargate, EC2/K3s, private Agent runtime, and the two compiled
+conformance profiles. The application stage reuses the Control Plane ALB and owns
+only its host-based rule, target group, security-group rules, DNS aliases, and
+Testkit repository. Its current `stateless_application` verification coordinates
+one acceptance run as part of this concrete composition; it is not a reusable
+multi-suite API. Separating suite execution from environment setup remains a later
+decision that should not introduce a generic DAG or plugin registry prematurely.
 
 ## Evidence and acceptance vocabulary
 

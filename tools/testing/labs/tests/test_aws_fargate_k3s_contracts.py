@@ -121,6 +121,66 @@ def test_config_error_codes_are_stable(mutate, path, code):
     assert "cleartext" not in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("mutate", "path", "code"),
+    [
+        (
+            lambda value: value["backend"].update(records_bucket="bucket;command"),
+            "$.backend.records_bucket",
+            "invalid_value",
+        ),
+        (
+            lambda value: value["backend"].update(lock_table="table command"),
+            "$.backend.lock_table",
+            "invalid_value",
+        ),
+        (
+            lambda value: value["artifacts"].update(image_platform="linux/amd64"),
+            "$.artifacts.image_platform",
+            "unsupported_option",
+        ),
+        (
+            lambda value: value["control_plane_host"].update(cpu=256),
+            "$.control_plane_host.cpu",
+            "invalid_value",
+        ),
+        (
+            lambda value: value["control_plane_host"].update(architecture="amd64"),
+            "$.control_plane_host.architecture",
+            "unsupported_option",
+        ),
+        (
+            lambda value: value["control_plane_host"].update(memory_mib=2048),
+            "$.control_plane_host.memory_mib",
+            "invalid_value",
+        ),
+        (
+            lambda value: value["cluster"].update(instance_type="m7g.large"),
+            "$.cluster.instance_type",
+            "unsupported_option",
+        ),
+        (
+            lambda value: value["cluster"].update(architecture="amd64"),
+            "$.cluster.architecture",
+            "unsupported_option",
+        ),
+        (
+            lambda value: value["cluster"].update(root_disk_gib=32),
+            "$.cluster.root_disk_gib",
+            "invalid_value",
+        ),
+    ],
+)
+def test_config_rejects_unvalidated_topology_choices(mutate, path, code):
+    value = example_dict()
+    mutate(value)
+
+    with pytest.raises(ContractError) as exc_info:
+        CompositionConfig.from_dict(value)
+
+    assert_issue(exc_info, path, code)
+
+
 def test_present_future_section_is_validated_before_it_is_required():
     value = example_dict()
     value["cluster"]["unexpected"] = "x"
@@ -465,7 +525,9 @@ def test_each_output_rejects_unknown_payload_fields(output_type, component, data
 
 
 def test_lifecycle_preserves_provided_resources_and_owns_ecr_per_environment():
-    resolved = resolve(CompositionConfig.from_dict(example_dict()), "cluster", IDENTITY)
+    resolved = resolve(
+        CompositionConfig.from_dict(example_dict()), "stateless_application", IDENTITY
+    )
     lifecycle = {entry.logical_resource: entry for entry in resolved.lifecycle}
 
     for name in (
@@ -480,6 +542,9 @@ def test_lifecycle_preserves_provided_resources_and_owns_ecr_per_environment():
         assert lifecycle[name].on_environment_teardown == "preserve"
     assert lifecycle["ecr_repositories"].lifecycle_scope == "environment"
     assert lifecycle["ecr_repositories"].on_environment_teardown == "delete"
+    assert "stateless_application" in lifecycle["hosted_zone"].consumed_by
+    assert "stateless_application" in lifecycle["control_plane_host"].consumed_by
+    assert "stateless_application" in lifecycle["cluster_host"].consumed_by
 
 
 def test_contract_module_has_no_cloud_sdk_or_effect_adapter_imports():

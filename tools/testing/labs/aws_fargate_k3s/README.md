@@ -36,6 +36,9 @@ The supported `through` values are cumulative:
 Sections may be supplied early and are validated whenever present. Runtime and
 application settings intentionally reuse the existing sections so the local lab
 does not introduce configuration that the minimal path does not need.
+Version 1 supports only the accepted low-cost topology: `linux/arm64`, Fargate
+`512/1024`, one `t4g.small` K3s node with a 20 GiB disk, and one task replica.
+Additional shapes require an explicit contract change and their own acceptance.
 
 Load and resolve the synthetic example without credentials:
 
@@ -155,8 +158,10 @@ passed acceptance.
   attaches the cluster to the workspace and proves recovery after a Control Plane
   task replacement.
 - `stateless_application` copies the selected immutable Testkit image into the
-  environment ECR repository, exposes the temporary Gateway through an ACM-backed
-  ALB, and requires passing `alpha-core` and `http-publication` reports with cleanup.
+  environment ECR repository, routes its temporary Gateway through a host-based
+  rule on the Control Plane ALB, and requires passing `alpha-core` and
+  `http-publication` reports with cleanup. The stage owns the rule, target group,
+  two security-group rules and DNS aliases; teardown preserves the shared ALB.
 
 After OpenTofu reaches an empty state, teardown also checks the corresponding AWS
 APIs. The checks cover ECR repositories and policies, RDS instance/snapshots/backups,
@@ -170,6 +175,11 @@ credentials.
 The shared bucket currently has no automatic expiration. A Foundation-owned S3
 Lifecycle policy may later enforce the recorded retention without giving this
 runner authority to change or recursively clean the shared bucket.
+
+The Testkit source is resolved from the latest published release when this stage
+starts and its immutable digest is recorded. If verification stops before the
+stage proof is committed, a later resume can observe a newer latest release; a
+future reusable suite input should make that source explicit.
 
 ## Lifecycle and outputs
 
