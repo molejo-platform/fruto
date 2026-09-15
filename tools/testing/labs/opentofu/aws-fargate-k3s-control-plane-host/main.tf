@@ -224,11 +224,12 @@ resource "aws_lb" "control_plane" {
 }
 
 resource "aws_lb_target_group" "control_plane" {
-  name        = "${local.name}-cp"
-  port        = local.container_port
-  protocol    = "HTTP"
-  target_type = "ip"
-  vpc_id      = var.vpc_id
+  name                 = "${local.name}-cp"
+  port                 = local.container_port
+  protocol             = "HTTP"
+  target_type          = "ip"
+  vpc_id               = var.vpc_id
+  deregistration_delay = 10
 
   health_check {
     enabled             = true

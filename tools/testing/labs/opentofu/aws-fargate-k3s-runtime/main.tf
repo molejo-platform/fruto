@@ -18,6 +18,8 @@ variable "account_id" { type = string }
 variable "region" { type = string }
 variable "environment_id" { type = string }
 variable "vpc_id" { type = string }
+variable "https_listener_arn" { type = string }
+variable "alb_security_group_id" { type = string }
 variable "task_security_group_id" { type = string }
 variable "cluster_security_group_id" { type = string }
 variable "execution_role_name" { type = string }
@@ -53,6 +55,46 @@ resource "aws_service_discovery_service" "control_plane" {
   tags = local.tags
 }
 
+resource "aws_lb_target_group" "agent_enrollment" {
+  name                 = "molejo-${var.environment_id}-enroll"
+  port                 = 8081
+  protocol             = "HTTP"
+  target_type          = "ip"
+  vpc_id               = var.vpc_id
+  deregistration_delay = 10
+
+  health_check {
+    enabled             = true
+    path                = "/healthz"
+    protocol            = "HTTP"
+    healthy_threshold   = 2
+    unhealthy_threshold = 2
+    timeout             = 5
+    interval            = 30
+    matcher             = "200-499"
+  }
+
+  tags = local.tags
+}
+
+resource "aws_lb_listener_rule" "agent_enrollment" {
+  listener_arn = var.https_listener_arn
+  priority     = 100
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.agent_enrollment.arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/agent/*"]
+    }
+  }
+
+  tags = local.tags
+}
+
 resource "aws_vpc_security_group_ingress_rule" "agent_grpc" {
   security_group_id            = var.task_security_group_id
   referenced_security_group_id = var.cluster_security_group_id
@@ -60,6 +102,26 @@ resource "aws_vpc_security_group_ingress_rule" "agent_grpc" {
   from_port                    = 8443
   to_port                      = 8443
   description                  = "Cluster Agent mTLS to Control Plane"
+  tags                         = local.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "agent_enrollment" {
+  security_group_id            = var.task_security_group_id
+  referenced_security_group_id = var.alb_security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 8081
+  to_port                      = 8081
+  description                  = "ALB HTTPS enrollment to Control Plane"
+  tags                         = local.tags
+}
+
+resource "aws_vpc_security_group_egress_rule" "agent_enrollment" {
+  security_group_id            = var.alb_security_group_id
+  referenced_security_group_id = var.task_security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 8081
+  to_port                      = 8081
+  description                  = "ALB HTTPS enrollment to Control Plane"
   tags                         = local.tags
 }
 
@@ -108,9 +170,10 @@ output "identity" {
 
 output "runtime" {
   value = {
-    namespace_id        = aws_service_discovery_private_dns_namespace.runtime.id
-    service_id          = aws_service_discovery_service.control_plane.id
-    service_arn         = aws_service_discovery_service.control_plane.arn
-    agent_grpc_hostname = "control-plane.${local.namespace_name}"
+    namespace_id                      = aws_service_discovery_private_dns_namespace.runtime.id
+    service_id                        = aws_service_discovery_service.control_plane.id
+    service_arn                       = aws_service_discovery_service.control_plane.arn
+    agent_grpc_hostname               = "control-plane.${local.namespace_name}"
+    agent_enrollment_target_group_arn = aws_lb_target_group.agent_enrollment.arn
   }
 }

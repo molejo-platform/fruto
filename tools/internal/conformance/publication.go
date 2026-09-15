@@ -557,7 +557,7 @@ func waitHTTPS(ctx context.Context, config PublicationConfig, hostname string, s
 		if observed.status != status {
 			return false, nil
 		}
-		return !requireMarker || strings.Contains(observed.body, "molejo conformance"), nil
+		return !requireMarker || strings.Contains(observed.body, "Molejo Testkit"), nil
 	})
 	if err != nil && lastProbeError != nil {
 		err = fmt.Errorf("%w; last probe failed: %v", err, lastProbeError)
@@ -588,7 +588,7 @@ func probeHTTPS(ctx context.Context, config PublicationConfig, hostname string) 
 			return http.ErrUseLastResponse
 		},
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+hostname+"/", nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+hostname+"/en/", nil)
 	if err != nil {
 		return httpsEvidence{}, err
 	}

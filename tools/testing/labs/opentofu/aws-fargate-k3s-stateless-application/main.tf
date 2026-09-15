@@ -106,6 +106,7 @@ resource "aws_lb" "edge" {
   subnets                    = var.subnet_ids
   enable_deletion_protection = false
   drop_invalid_header_fields = true
+  preserve_host_header       = true
   tags                       = local.tags
 }
 

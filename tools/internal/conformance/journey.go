@@ -164,7 +164,7 @@ func runApplicationLifecycle(run *ScenarioContext) error {
 	}
 
 	streamContext, cancelStream := context.WithTimeout(ctx, 30*time.Second)
-	streamErr := client.Stream(streamContext, observabilityPath+"/logs/live", "molejo-conformance")
+	streamErr := client.Stream(streamContext, observabilityPath+"/logs/live", "http.request.completed")
 	cancelStream()
 	if streamErr != nil {
 		return fmt.Errorf("read and cancel live logs: %w", streamErr)

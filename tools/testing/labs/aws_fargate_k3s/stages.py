@@ -192,6 +192,10 @@ class AwsStageActions:
             return {
                 **values,
                 "vpc_id": network["vpc_id"],
+                "https_listener_arn": host.listener_arn,
+                "alb_security_group_id": self.elbv2.describe_load_balancers(
+                    LoadBalancerArns=[host.alb_arn]
+                )["LoadBalancers"][0]["SecurityGroups"][0],
                 "task_security_group_id": host.task_security_group_id,
                 "cluster_security_group_id": cluster["security_group_id"],
                 "execution_role_name": host.execution_role_arn.rsplit("/", 1)[-1],
@@ -566,11 +570,21 @@ class AwsStageActions:
         if stage != "runtime":
             return
         control = self._control_plane_infra(record)
+        host = ControlPlaneHostOutput.from_dict(
+            self._control_plane_host_contract(record), record.identity
+        )
         self.ecs.update_service(
             cluster=control["cluster_arn"],
             service=control["service_name"],
             taskDefinition=control["task_definition_arn"],
             serviceRegistries=[],
+            loadBalancers=[
+                {
+                    "targetGroupArn": host.target_group_arn,
+                    "containerName": "console-web",
+                    "containerPort": 8080,
+                }
+            ],
             forceNewDeployment=True,
         )
         self.ecs.get_waiter("services_stable").wait(
@@ -1411,17 +1425,19 @@ echo '{installer["sha256"]}  /tmp/k3s-install.sh' | sha256sum -c -
 chmod 0700 /tmp/k3s-install.sh
 INSTALL_K3S_VERSION='{config["k3s_version"]}' INSTALL_K3S_EXEC='server --disable=traefik --disable=servicelb --write-kubeconfig-mode=0600 --kubelet-arg=image-credential-provider-config=/etc/rancher/k3s/credential-provider-config.yaml --kubelet-arg=image-credential-provider-bin-dir=/usr/local/libexec/kubelet-credential-providers' /tmp/k3s-install.sh
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+for attempt in $(seq 1 60); do test -n "$(k3s kubectl get node -o name 2>/dev/null)" && break; sleep 5; done
+test -n "$(k3s kubectl get node -o name)"
 k3s kubectl wait node --all --for=condition=Ready --timeout=300s
 k3s kubectl delete pod molejo-ecr-pull --ignore-not-found --wait=true
 k3s ctr images rm '{image}' || true
-k3s kubectl run molejo-ecr-pull --image='{image}' --restart=Never
+k3s kubectl run molejo-ecr-pull --image='{image}' --env=MOLEJO_CONSOLE_API_MODE=local-http --restart=Never
 k3s kubectl wait pod/molejo-ecr-pull --for=condition=Ready --timeout=300s
 k3s kubectl delete pod molejo-ecr-pull --wait=true
 systemctl restart k3s
 for attempt in $(seq 1 60); do k3s kubectl get --raw=/readyz >/dev/null 2>&1 && break; sleep 5; done
 k3s kubectl get --raw=/readyz >/dev/null
 k3s ctr images rm '{image}' || true
-k3s kubectl run molejo-ecr-pull --image='{image}' --restart=Never
+k3s kubectl run molejo-ecr-pull --image='{image}' --env=MOLEJO_CONSOLE_API_MODE=local-http --restart=Never
 k3s kubectl wait pod/molejo-ecr-pull --for=condition=Ready --timeout=300s
 k3s kubectl delete pod molejo-ecr-pull --wait=true
 printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='{{.metadata.uid}}')"
@@ -1458,9 +1474,10 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
             "Description": "Molejo lab K3s output",
             "Type": "String",
             "Value": json.dumps(contract.to_dict(), separators=(",", ":"), sort_keys=True),
-            "Overwrite": True,
         }
-        if not self._parameter_exists(parameter):
+        if self._parameter_exists(parameter):
+            parameter_request["Overwrite"] = True
+        else:
             parameter_request["Tags"] = [
                 {"Key": "ManagedBy", "Value": "molejo-test-tools"},
                 {"Key": "EnvironmentId", "Value": record.identity.environment_id},
@@ -1501,13 +1518,12 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
         contents = self.store.get_bytes(bucket, key)
         if contents is None:
             with tempfile.TemporaryDirectory(prefix="molejo-ecr-provider-") as temporary:
-                output = Path(temporary) / "ecr-credential-provider"
                 env = {
                     **os.environ,
                     "CGO_ENABLED": "0",
                     "GOOS": "linux",
                     "GOARCH": config["architecture"],
-                    "GOBIN": temporary,
+                    "GOPATH": temporary,
                     "GOCACHE": str(ROOT / ".local/go-cache"),
                     "GOMODCACHE": str(ROOT / ".local/go-mod-cache"),
                 }
@@ -1515,13 +1531,18 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
                     [
                         "go",
                         "install",
-                        "github.com/kubernetes/cloud-provider-aws/cmd/ecr-credential-provider@"
+                        "k8s.io/cloud-provider-aws/cmd/ecr-credential-provider@"
                         + config["credential_provider_version"],
                     ],
                     env=env,
                     timeout=1800,
                 )
-                contents = output.read_bytes()
+                outputs = list(Path(temporary).glob("bin/**/ecr-credential-provider"))
+                if len(outputs) != 1:
+                    raise EnvironmentOperationError(
+                        "ECR credential provider build output is invalid"
+                    )
+                contents = outputs[0].read_bytes()
             self.store.put_bytes(bucket, key, contents, "application/octet-stream")
         return {"key": key, "sha256": hashlib.sha256(contents).hexdigest()}
 
@@ -1531,7 +1552,10 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
         contents = self.store.get_bytes(bucket, key)
         if contents is None:
             try:
-                with urllib.request.urlopen("https://get.k3s.io", timeout=30) as response:
+                request = urllib.request.Request(
+                    "https://get.k3s.io", headers={"User-Agent": "molejo-lab/1"}
+                )
+                with urllib.request.urlopen(request, timeout=30) as response:
                     contents = response.read()
             except OSError as exc:
                 raise EnvironmentOperationError("K3s installer download failed") from exc
@@ -1574,7 +1598,9 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
                     "req",
                     "-x509",
                     "-newkey",
-                    "rsa:2048",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-256",
                     "-nodes",
                     "-days",
                     "30",
@@ -1663,8 +1689,13 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
             headers={"Content-Type": "application/json", "Origin": origin},
             method="POST",
         )
-        with opener.open(request, timeout=30) as response:
-            session = json.load(response)
+        try:
+            with opener.open(request, timeout=30) as response:
+                session = json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise EnvironmentOperationError(
+                f"control plane API POST /api/v1/session returned {exc.code}"
+            ) from exc
         return opener, origin, session
 
     @staticmethod
@@ -1688,10 +1719,15 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         request = urllib.request.Request(origin + path, data=data, headers=headers, method=method)
-        with opener.open(request, timeout=30) as response:
-            if response.status == 204:
-                return {}
-            return json.load(response)
+        try:
+            with opener.open(request, timeout=30) as response:
+                if response.status == 204:
+                    return {}
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise EnvironmentOperationError(
+                f"control plane API {method} {path} returned {exc.code}"
+            ) from exc
 
     def _ensure_cluster_invitation(self, record: EnvironmentRecord) -> str:
         opener, origin, session = self._api_session(record)
@@ -1701,7 +1737,7 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
         if len(matches) > 1:
             raise EnvironmentOperationError("runtime cluster registration is ambiguous")
         token_name = self._agent_secret_parameters(record)[4]
-        if matches and self._parameter_exists(token_name):
+        if matches and matches[0].get("status") == "Active" and self._parameter_exists(token_name):
             return matches[0]["id"]
         if matches:
             cluster_id = matches[0]["id"]
@@ -1726,16 +1762,25 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
         token = invitation["enrollmentToken"]
         if len(token) != 64:
             raise EnvironmentOperationError("cluster enrollment token is invalid")
-        self.ssm.put_parameter(
-            Name=token_name,
-            Description="Molejo lab Agent enrollment token",
-            Type="SecureString",
-            Value=token,
-            Tags=[
-                {"Key": "ManagedBy", "Value": "molejo-test-tools"},
-                {"Key": "EnvironmentId", "Value": record.identity.environment_id},
-            ],
-        )
+        if self._parameter_exists(token_name):
+            self.ssm.put_parameter(
+                Name=token_name,
+                Description="Molejo lab Agent enrollment token",
+                Type="SecureString",
+                Value=token,
+                Overwrite=True,
+            )
+        else:
+            self.ssm.put_parameter(
+                Name=token_name,
+                Description="Molejo lab Agent enrollment token",
+                Type="SecureString",
+                Value=token,
+                Tags=[
+                    {"Key": "ManagedBy", "Value": "molejo-test-tools"},
+                    {"Key": "EnvironmentId", "Value": record.identity.environment_id},
+                ],
+            )
         return cluster_id
 
     def _runtime_task_definition(
@@ -1750,7 +1795,11 @@ printf 'cluster_uid=%s\n' "$(k3s kubectl get namespace kube-system -o jsonpath='
             item["name"]: item["value"] for item in control_container.get("environment", [])
         }
         environment.update(
-            {"MOLEJO_AGENT_GRPC_ADDR": ":8443", "MOLEJO_AGENT_CERTIFICATE_TTL": "168h"}
+            {
+                "MOLEJO_HTTP_ADDR": ":8081",
+                "MOLEJO_AGENT_GRPC_ADDR": ":8443",
+                "MOLEJO_AGENT_CERTIFICATE_TTL": "168h",
+            }
         )
         control_container["environment"] = [
             {"name": name, "value": value} for name, value in sorted(environment.items())
@@ -1884,17 +1933,32 @@ printf 'cluster_id=%s\n' '{cluster_id}'
             "service_id",
             "service_arn",
             "agent_grpc_hostname",
+            "agent_enrollment_target_group_arn",
         }.issubset(runtime):
             raise EnvironmentOperationError("runtime infrastructure output is incomplete")
         tls_names = self._ensure_agent_tls(record, runtime["agent_grpc_hostname"])
-        cluster_id = self._ensure_cluster_invitation(record)
         control = self._control_plane_infra(record)
+        host = ControlPlaneHostOutput.from_dict(
+            self._control_plane_host_contract(record), record.identity
+        )
         runtime_definition = self._runtime_task_definition(record, control, tls_names)
         self.ecs.update_service(
             cluster=control["cluster_arn"],
             service=control["service_name"],
             taskDefinition=runtime_definition,
             serviceRegistries=[{"registryArn": runtime["service_arn"]}],
+            loadBalancers=[
+                {
+                    "targetGroupArn": host.target_group_arn,
+                    "containerName": "console-web",
+                    "containerPort": 8080,
+                },
+                {
+                    "targetGroupArn": runtime["agent_enrollment_target_group_arn"],
+                    "containerName": "control-plane-api",
+                    "containerPort": 8081,
+                },
+            ],
             forceNewDeployment=True,
         )
         self.ecs.get_waiter("services_stable").wait(
@@ -1902,6 +1966,7 @@ printf 'cluster_id=%s\n' '{cluster_id}'
             services=[control["service_name"]],
             WaiterConfig={"Delay": 10, "MaxAttempts": 120},
         )
+        cluster_id = self._ensure_cluster_invitation(record)
         cluster_output = json.loads(
             self.ssm.get_parameter(
                 Name=f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
@@ -1945,10 +2010,11 @@ printf 'cluster_id=%s\n' '{cluster_id}'
 
     def _resolve_testkit_release(self) -> dict[str, str]:
         try:
-            with urllib.request.urlopen(
+            request = urllib.request.Request(
                 "https://api.github.com/repos/molejo-platform/testkit/releases/latest",
-                timeout=30,
-            ) as response:
+                headers={"User-Agent": "molejo-lab/1"},
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
                 release = json.load(response)
         except (OSError, ValueError) as exc:
             raise EnvironmentOperationError("latest Testkit release resolution failed") from exc
@@ -1966,10 +2032,26 @@ printf 'cluster_id=%s\n' '{cluster_id}'
 
     def _publish_testkit(self, record: EnvironmentRecord, repository: str) -> dict[str, str]:
         release = self._resolve_testkit_release()
+        repository_name = repository.split("/", 1)[1]
+        tag = release["release"].removeprefix("v")
+        try:
+            image = self.ecr.describe_images(
+                repositoryName=repository_name,
+                imageIds=[{"imageTag": tag}],
+            )["imageDetails"][0]
+            return {
+                **release,
+                "destination": f"{repository}@{image['imageDigest']}",
+                "destination_digest": image["imageDigest"],
+            }
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ImageNotFoundException":
+                raise
         token = self.ecr.get_authorization_token()["authorizationData"][0]
         username, password = base64.b64decode(token["authorizationToken"]).decode().split(":", 1)
         docker_config = Path(tempfile.mkdtemp(prefix="molejo-testkit-docker-"))
         docker_config.chmod(0o700)
+        self._link_buildx_plugin(docker_config)
         env = {**os.environ, "DOCKER_CONFIG": str(docker_config)}
         try:
             self._run(
@@ -1985,7 +2067,6 @@ printf 'cluster_id=%s\n' '{cluster_id}'
                 input_text=password,
                 timeout=60,
             )
-            tag = release["release"].removeprefix("v")
             self._run(
                 [
                     "docker",
@@ -2001,7 +2082,6 @@ printf 'cluster_id=%s\n' '{cluster_id}'
             )
         finally:
             shutil.rmtree(docker_config, ignore_errors=True)
-        repository_name = repository.split("/", 1)[1]
         for _ in range(60):
             try:
                 image = self.ecr.describe_images(
@@ -2052,6 +2132,10 @@ spec:
           default: true
 EOF
 k3s kubectl apply -f /tmp/traefik-chart.yaml
+for attempt in $(seq 1 60); do k3s kubectl get namespace traefik >/dev/null 2>&1 && break; sleep 2; done
+k3s kubectl get namespace traefik >/dev/null
+for attempt in $(seq 1 150); do k3s kubectl -n traefik get deployment traefik >/dev/null 2>&1 && break; sleep 2; done
+k3s kubectl -n traefik get deployment traefik >/dev/null
 k3s kubectl -n traefik rollout status deployment/traefik --timeout=300s
 k3s kubectl create namespace publication-edge --dry-run=client -o yaml | k3s kubectl apply -f -
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -sha256 -subj '/CN={exact}' -addext 'subjectAltName=DNS:{exact},DNS:{wildcard}' -keyout /tmp/edge.key -out /tmp/edge.crt >/dev/null 2>&1
@@ -2067,7 +2151,7 @@ spec:
   listeners:
     - name: apex
       protocol: HTTPS
-      port: 443
+      port: 8443
       hostname: "{exact}"
       tls:
         mode: Terminate
@@ -2076,7 +2160,7 @@ spec:
         namespaces: {{from: All}}
     - name: pool
       protocol: HTTPS
-      port: 443
+      port: 8443
       hostname: "{wildcard}"
       tls:
         mode: Terminate
@@ -2108,15 +2192,25 @@ k3s kubectl -n publication-edge wait gateway/external --for=condition=Programmed
     def _start_private_probe(self, instance_id: str) -> str:
         script = """set -Eeuo pipefail
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+rm -f /tmp/molejo-private-probe-ok /tmp/molejo-private-probe-until
+k3s kubectl get services -A -l app.kubernetes.io/managed-by=molejo-platform-operator -o jsonpath='{range .items[*]}{.metadata.uid}{"\\n"}{end}' > /tmp/molejo-private-probe-baseline
 for attempt in $(seq 1 300); do
-  LINE=$(k3s kubectl get services -A -l app.kubernetes.io/managed-by=molejo-platform-operator -o jsonpath='{range .items[*]}{.spec.clusterIP}{" "}{.spec.ports[0].port}{"\\n"}{end}' | head -n1)
-  if test -n "$LINE"; then
-    set -- $LINE
-    BODY=$(curl -fsS --max-time 10 "http://$1:$2/") && test -n "$BODY" && exit 0
+  k3s kubectl get services -A -l app.kubernetes.io/managed-by=molejo-platform-operator -o jsonpath='{range .items[*]}{.metadata.uid}{" "}{.spec.clusterIP}{" "}{.spec.ports[0].port}{"\\n"}{end}' |
+    while read -r SERVICE_UID IP PORT; do
+      grep -qxF "$SERVICE_UID" /tmp/molejo-private-probe-baseline && continue
+      test -n "$IP" || continue
+      if BODY=$(curl -fsS --max-time 10 "http://$IP:$PORT/api/status") && test -n "$BODY"; then
+        touch /tmp/molejo-private-probe-ok
+        test -f /tmp/molejo-private-probe-until || expr $(date +%s) + 90 > /tmp/molejo-private-probe-until
+      fi
+    done
+  if test -f /tmp/molejo-private-probe-until && test $(date +%s) -ge $(cat /tmp/molejo-private-probe-until); then
+    break
   fi
   sleep 2
 done
-exit 1
+test -f /tmp/molejo-private-probe-ok
+rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molejo-private-probe-until
 """
         return self.ssm.send_command(
             InstanceIds=[instance_id],
