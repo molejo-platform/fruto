@@ -21,6 +21,7 @@ type RunConfig struct {
 	Password      string
 	Image         string
 	Publication   PublicationConfig
+	Stateful      StatefulConfig
 	OutputDir     string
 	Progress      func(string)
 }
@@ -122,6 +123,21 @@ func validateRunConfig(config RunConfig) error {
 		if err := validatePublicationConfig(config.Publication, config.Target); err != nil {
 			return err
 		}
+	}
+	if config.Profile.ID == StatefulProfileID {
+		if err := validateStatefulConfig(config.Stateful, config.Target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStatefulConfig(config StatefulConfig, target Target) error {
+	if config.Hostname == "" || config.Port < 1 || config.Port > 65535 || config.CAFile == "" || config.CertificatePEM == "" || config.PrivateKeyPEM == "" || config.Password == "" || config.ExternalHookDir == "" {
+		return errors.New("stateful profile requires hostname, port, TLS material, password, and external hook directory")
+	}
+	if !target.Disposable {
+		return errors.New("stateful profile manages storage binding only on a disposable target")
 	}
 	return nil
 }

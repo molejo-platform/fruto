@@ -222,6 +222,28 @@ class AwsStageActions:
                 "cluster_security_group_id": cluster["security_group_id"],
                 "node_role_name": cluster["role_name"],
             }
+        if stage == "stateful_application":
+            host = ControlPlaneHostOutput.from_dict(
+                self._contract(stage_proofs, "control_plane_host"), record.identity
+            )
+            cluster = stage_proofs.get("cluster", {}).get("outputs", {}).get("cluster", {})
+            stateless = (
+                stage_proofs.get("stateless_application", {}).get("outputs", {}).get("edge", {})
+            )
+            instance = self.ec2.describe_instances(InstanceIds=[cluster["instance_id"]])[
+                "Reservations"
+            ][0]["Instances"][0]
+            return {
+                **values,
+                "hosted_zone_id": config["domain"]["hosted_zone_id"],
+                "base_domain": config["domain"]["base_domain"],
+                "cluster_public_ip": instance["PublicIpAddress"],
+                "cluster_security_group_id": cluster["security_group_id"],
+                "authorized_cidr": config["stateful_application"]["authorized_cidr"],
+                "task_role_name": host.task_role_arn.rsplit("/", 1)[-1],
+                "execution_role_name": host.execution_role_arn.rsplit("/", 1)[-1],
+                "testkit_repository": stateless["testkit_repository"],
+            }
         raise EnvironmentOperationError("stage values are not supported")
 
     def verify(
@@ -254,6 +276,8 @@ class AwsStageActions:
             return self._verify_runtime(record, proof)
         if stage == "stateless_application":
             return self._verify_stateless_application(record, proof)
+        if stage == "stateful_application":
+            return self._verify_stateful_application(record, proof)
         raise EnvironmentOperationError("stage verification is not supported")
 
     def _select_region(self, region: str) -> None:
@@ -523,6 +547,33 @@ class AwsStageActions:
                 "shared_load_balancer_preserved": bool(proof),
                 "testkit_repository_absent": True,
             }
+        if stage == "stateful_application":
+            if proof:
+                stateful = proof.get("outputs", {}).get("stateful", {})
+                if stateful.get("ingress_rule_id"):
+                    self._require_security_group_rule_absent(stateful["ingress_rule_id"])
+                table = stateful.get("secret_table_name")
+                if table:
+                    try:
+                        self.session.client("dynamodb", region_name=self.region).describe_table(
+                            TableName=table
+                        )
+                    except ClientError as exc:
+                        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                            raise
+                    else:
+                        raise EnvironmentOperationError("stateful teardown left its secret table")
+            hostname = f"pg-{record.identity.environment_id}.{record.resolved_config['domain']['base_domain']}"
+            records = self.route53.list_resource_record_sets(
+                HostedZoneId=record.resolved_config["domain"]["hosted_zone_id"],
+                StartRecordName=hostname,
+                StartRecordType="A",
+                MaxItems="1",
+            )["ResourceRecordSets"]
+            if records and records[0]["Name"].rstrip(".") == hostname:
+                raise EnvironmentOperationError("stateful teardown left its DNS record")
+            self._require_parameter_absent(self._parameter_fingerprint_name(record))
+            return {"dns_absent": True, "ingress_absent": True, "secret_table_absent": True}
         if stage == "control_plane_host":
             hostname = f"cp-{record.identity.environment_id}.{record.resolved_config['domain']['base_domain']}"
             record_sets = self.route53.list_resource_record_sets(
@@ -564,6 +615,27 @@ class AwsStageActions:
     def before_destroy(
         self, stage: str, record: EnvironmentRecord, proof: dict[str, Any] | None
     ) -> None:
+        if stage == "stateful_application":
+            try:
+                cluster = self._cluster_contract(record)
+                command = self.ssm.send_command(
+                    InstanceIds=[cluster.instance_id],
+                    DocumentName="AWS-RunShellScript",
+                    Parameters={
+                        "commands": [
+                            "k3s kubectl -n molejo-system delete gateway molejo --ignore-not-found --wait=true"
+                        ]
+                    },
+                    TimeoutSeconds=300,
+                )["Command"]["CommandId"]
+                self._wait_command(command, cluster.instance_id)
+            finally:
+                try:
+                    self.ssm.delete_parameter(Name=self._parameter_fingerprint_name(record))
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "ParameterNotFound":
+                        raise
+            return
         if stage == "stateless_application":
             try:
                 cluster = ClusterOutput.from_dict(
@@ -2529,6 +2601,634 @@ rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molej
                 "routing": "stateless_application",
             },
         }
+
+    def _verify_stateful_application(
+        self, record: EnvironmentRecord, proof: dict[str, Any]
+    ) -> dict[str, Any]:
+        required = {
+            "aws_dynamodb_table.secrets",
+            "aws_iam_role_policy.secret_store",
+            "aws_iam_role_policy.fingerprint_key",
+            "aws_vpc_security_group_ingress_rule.postgres",
+            "aws_route53_record.postgres",
+        }
+        if not required.issubset(set(proof.get("resource_addresses", []))):
+            raise EnvironmentOperationError("stateful topology proof is incomplete")
+        stateful = proof.get("outputs", {}).get("stateful", {})
+        if not isinstance(stateful, dict) or not {
+            "hostname",
+            "node_port",
+            "authorized_cidr",
+            "ingress_rule_id",
+            "secret_table_name",
+            "fingerprint_parameter_name",
+        }.issubset(stateful):
+            raise EnvironmentOperationError("stateful output is incomplete")
+        self._ensure_parameter_fingerprint(record)
+        self._enable_stateful_control_plane(record, stateful)
+        cluster = self._cluster_contract(record)
+        self._prepare_tcp_edge(record, cluster.instance_id, stateful["node_port"])
+        image = self._publish_stateful_fixture(record)
+        result = self._run_stateful_conformance(record, cluster, stateful, image)
+        return {
+            "stage": "stateful_application",
+            "topology": "ec2-traefik-tcproute",
+            "hostname": stateful["hostname"],
+            "external_port": stateful["node_port"],
+            "authorized_cidr": stateful["authorized_cidr"],
+            "image_digest": image.rsplit("@", 1)[1],
+            **result,
+        }
+
+    @staticmethod
+    def _parameter_fingerprint_name(record: EnvironmentRecord) -> str:
+        return f"/molejo/labs/{record.identity.environment_id}/secrets/parameter-fingerprint-key"
+
+    def _ensure_parameter_fingerprint(self, record: EnvironmentRecord) -> None:
+        name = self._parameter_fingerprint_name(record)
+        if self._parameter_exists(name):
+            return
+        self.ssm.put_parameter(
+            Name=name,
+            Description="Molejo lab application parameter fingerprint key",
+            Type="SecureString",
+            Value=secrets.token_hex(32),
+            Tags=[
+                {"Key": "ManagedBy", "Value": "molejo-test-tools"},
+                {"Key": "EnvironmentId", "Value": record.identity.environment_id},
+            ],
+        )
+
+    def _cluster_contract(self, record: EnvironmentRecord) -> ClusterOutput:
+        return ClusterOutput.from_dict(
+            json.loads(
+                self.ssm.get_parameter(
+                    Name=f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
+                )["Parameter"]["Value"]
+            ),
+            record.identity,
+        )
+
+    def _enable_stateful_control_plane(
+        self, record: EnvironmentRecord, stateful: dict[str, Any]
+    ) -> None:
+        control = self._control_plane_infra(record)
+        current = self.ecs.describe_task_definition(taskDefinition=control["task_definition_arn"])[
+            "taskDefinition"
+        ]
+        containers = current["containerDefinitions"]
+        container = next(item for item in containers if item["name"] == "control-plane-api")
+        environment = {item["name"]: item["value"] for item in container.get("environment", [])}
+        environment.update(
+            {
+                "MOLEJO_PARAMETER_DYNAMODB_TABLE": stateful["secret_table_name"],
+                "MOLEJO_PUBLIC_DOMAIN": record.resolved_config["domain"]["base_domain"],
+                "MOLEJO_PUBLIC_STATEFUL_DOMAIN": record.resolved_config["domain"]["base_domain"],
+                "MOLEJO_PUBLIC_TCP_ENABLED": "true",
+                "MOLEJO_PUBLIC_TCP_ADDRESS": stateful["hostname"],
+                "MOLEJO_PUBLIC_TCP_MIN_PORT": str(stateful["node_port"]),
+                "MOLEJO_PUBLIC_TCP_MAX_PORT": str(stateful["node_port"]),
+            }
+        )
+        container["environment"] = [
+            {"name": name, "value": value} for name, value in sorted(environment.items())
+        ]
+        secret_values = {item["name"]: item["valueFrom"] for item in container.get("secrets", [])}
+        secret_values["MOLEJO_PARAMETER_FINGERPRINT_KEY"] = (
+            f"arn:aws:ssm:{record.identity.region}:{record.identity.account_id}:"
+            f"parameter{stateful['fingerprint_parameter_name']}"
+        )
+        container["secrets"] = [
+            {"name": name, "valueFrom": value} for name, value in sorted(secret_values.items())
+        ]
+        response = self.ecs.register_task_definition(
+            family=f"molejo-{record.identity.environment_id}-control-plane-stateful",
+            taskRoleArn=current["taskRoleArn"],
+            executionRoleArn=current["executionRoleArn"],
+            networkMode=current["networkMode"],
+            containerDefinitions=containers,
+            requiresCompatibilities=["FARGATE"],
+            cpu=current["cpu"],
+            memory=current["memory"],
+            runtimePlatform=current["runtimePlatform"],
+            tags=[
+                {"key": "ManagedBy", "value": "molejo-test-tools"},
+                {"key": "EnvironmentId", "value": record.identity.environment_id},
+            ],
+        )
+        self.ecs.update_service(
+            cluster=control["cluster_arn"],
+            service=control["service_name"],
+            taskDefinition=response["taskDefinition"]["taskDefinitionArn"],
+            forceNewDeployment=True,
+        )
+        self.ecs.get_waiter("services_stable").wait(
+            cluster=control["cluster_arn"],
+            services=[control["service_name"]],
+            WaiterConfig={"Delay": 10, "MaxAttempts": 120},
+        )
+
+    def _prepare_tcp_edge(
+        self, record: EnvironmentRecord, instance_id: str, node_port: int
+    ) -> None:
+        script = f"""set -Eeuo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+python3 - <<'PY'
+from pathlib import Path
+p = Path('/var/lib/rancher/k3s/server/manifests/traefik.yaml')
+if p.exists(): p.unlink()
+PY
+cat >/tmp/traefik-chart.yaml <<'EOF'
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata: {{name: traefik, namespace: kube-system}}
+spec:
+  chart: https://traefik.github.io/charts/traefik/traefik-41.2.0.tgz
+  version: 41.2.0
+  targetNamespace: traefik
+  createNamespace: true
+  valuesContent: |-
+    deployment: {{replicas: 1}}
+    providers:
+      kubernetesGateway: {{enabled: true, experimentalChannel: true}}
+      kubernetesIngress: {{enabled: false}}
+      kubernetesCRD: {{enabled: false}}
+    gateway: {{enabled: false}}
+    gatewayClass: {{enabled: true, name: traefik}}
+    ingressClass: {{enabled: false}}
+    ingressRoute: {{dashboard: {{enabled: false}}}}
+    api: {{dashboard: false}}
+    service:
+      spec: {{type: NodePort, externalTrafficPolicy: Local}}
+    ports:
+      websecure:
+        port: 8443
+        exposedPort: 443
+        nodePort: 32443
+        expose: {{default: true}}
+      postgres:
+        port: {node_port}
+        exposedPort: {node_port}
+        nodePort: {node_port}
+        expose: {{default: true}}
+    resources:
+      requests: {{cpu: 25m, memory: 64Mi}}
+      limits: {{cpu: 250m, memory: 256Mi}}
+EOF
+k3s kubectl apply -f /tmp/traefik-chart.yaml
+k3s kubectl -n traefik rollout status deployment/traefik --timeout=300s
+cat >/tmp/molejo-tcp-gateway.yaml <<'EOF'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {{name: molejo, namespace: molejo-system}}
+spec:
+  gatewayClassName: traefik
+  listeners:
+    - name: tcp-{node_port}
+      protocol: TCP
+      port: {node_port}
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: TCPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              platform.molejo.dev/http-publication: enabled
+EOF
+k3s kubectl apply -f /tmp/molejo-tcp-gateway.yaml
+k3s kubectl -n molejo-system wait gateway/molejo --for=condition=Programmed --timeout=300s
+"""
+        command = self.ssm.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script]},
+            TimeoutSeconds=900,
+        )["Command"]["CommandId"]
+        self._wait_command(command, instance_id)
+
+    def _publish_stateful_fixture(self, record: EnvironmentRecord) -> str:
+        proof = self.store.get_json(
+            record.resolved_config["backend"]["records_bucket"],
+            f"tests/molejo/environments/{record.identity.environment_id}/checks/stateless_application.json",
+        )
+        if not proof:
+            raise EnvironmentOperationError("stateless application evidence is missing")
+        if proof.get("http_publication", {}).get("status") != "PASS":
+            raise EnvironmentOperationError("stateless application evidence is not accepted")
+        repository_name = f"molejo-lab/{record.identity.environment_id}/testkit"
+        repository_uri = self.ecr.describe_repositories(repositoryNames=[repository_name])[
+            "repositories"
+        ][0]["repositoryUri"]
+        tag = "postgres-" + record.resolved_config["artifacts"]["source_revision"][:12]
+        try:
+            detail = self.ecr.describe_images(
+                repositoryName=repository_name, imageIds=[{"imageTag": tag}]
+            )["imageDetails"][0]
+            return f"{repository_uri}@{detail['imageDigest']}"
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ImageNotFoundException":
+                raise
+        token = self.ecr.get_authorization_token()["authorizationData"][0]
+        username, password = base64.b64decode(token["authorizationToken"]).decode().split(":", 1)
+        docker_config = Path(tempfile.mkdtemp(prefix="molejo-postgres-docker-"))
+        docker_config.chmod(0o700)
+        env = {**os.environ, "DOCKER_CONFIG": str(docker_config)}
+        try:
+            self._run(
+                [
+                    "docker",
+                    "login",
+                    "--username",
+                    username,
+                    "--password-stdin",
+                    token["proxyEndpoint"],
+                ],
+                env=env,
+                input_text=password,
+                timeout=60,
+            )
+            self._run(
+                [
+                    "docker",
+                    "buildx",
+                    "build",
+                    "--platform",
+                    "linux/arm64",
+                    "--push",
+                    "--tag",
+                    f"{repository_uri}:{tag}",
+                    str(ROOT / "test/fixtures/conformance-postgres"),
+                ],
+                env=env,
+                timeout=1800,
+            )
+        finally:
+            shutil.rmtree(docker_config, ignore_errors=True)
+        detail = self.ecr.describe_images(
+            repositoryName=repository_name, imageIds=[{"imageTag": tag}]
+        )["imageDetails"][0]
+        return f"{repository_uri}@{detail['imageDigest']}"
+
+    def _run_stateful_conformance(
+        self,
+        record: EnvironmentRecord,
+        cluster: ClusterOutput,
+        stateful: dict[str, Any],
+        image: str,
+    ) -> dict[str, Any]:
+        local = ROOT / ".local/aws-fargate-k3s" / record.identity.environment_id
+        local.mkdir(parents=True, exist_ok=True, mode=0o700)
+        binary = local / "molejo-conformance"
+        self._run(
+            [
+                "go",
+                "-C",
+                "tools",
+                "build",
+                "-trimpath",
+                "-o",
+                str(binary),
+                "./cmd/molejo-conformance",
+            ],
+            env={**os.environ, "GOCACHE": str(ROOT / ".local/go-cache")},
+            timeout=600,
+        )
+        opener, origin, _ = self._api_session(record)
+        clusters = self._api_json(opener, origin, "GET", "/api/v1/admin/clusters")["items"]
+        matches = [
+            item
+            for item in clusters
+            if item["name"] == f"molejo-{record.identity.environment_id}-k3s"
+        ]
+        if len(matches) != 1:
+            raise EnvironmentOperationError("runtime cluster registration is missing")
+        control = self._control_plane_infra(record)
+        api_ca = ssl.get_default_verify_paths().cafile
+        if not api_ca or not Path(api_ca).is_file():
+            raise EnvironmentOperationError("system CA bundle is unavailable")
+
+        with tempfile.TemporaryDirectory(prefix="molejo-stateful-") as directory:
+            scratch = Path(directory)
+            scratch.chmod(0o700)
+            self._generate_postgres_identity(scratch, stateful["hostname"])
+            (scratch / "postgres-password").write_text(secrets.token_urlsafe(32))
+            (scratch / "postgres-password").chmod(0o600)
+            owner_password = scratch / "owner-password"
+            owner_password.write_text(
+                self.ssm.get_parameter(
+                    Name=self._owner_password_parameter(record), WithDecryption=True
+                )["Parameter"]["Value"]
+            )
+            owner_password.chmod(0o600)
+            output = scratch / "run"
+            arguments = [
+                str(binary),
+                "run",
+                "--profile",
+                "stateful-application",
+                "--endpoint",
+                f"https://{control['hostname']}",
+                "--server-name",
+                control["hostname"],
+                "--host",
+                control["hostname"],
+                "--origin",
+                f"https://{control['hostname']}",
+                "--ca-file",
+                api_ca,
+                "--password-file",
+                str(owner_password),
+                "--image",
+                image,
+                "--output",
+                str(output),
+                "--cluster-id",
+                matches[0]["id"],
+                "--cluster-uid",
+                cluster.cluster_uid,
+                "--kube-context",
+                "default",
+                "--disposable-target",
+                "--timeout",
+                "20m",
+                "--stateful-host",
+                stateful["hostname"],
+                "--stateful-port",
+                str(stateful["node_port"]),
+                "--stateful-ca-file",
+                str(scratch / "ca.crt"),
+                "--stateful-certificate-file",
+                str(scratch / "server.crt"),
+                "--stateful-private-key-file",
+                str(scratch / "server.key"),
+                "--stateful-password-file",
+                str(scratch / "postgres-password"),
+                "--stateful-external-hook-dir",
+                str(output),
+            ]
+            process = subprocess.Popen(
+                arguments,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            request_path = output / "external-action.json"
+            result_path = output / "external-action-result.json"
+            request: dict[str, Any] | None = None
+            deadline = time.monotonic() + 1200
+            while process.poll() is None and time.monotonic() < deadline:
+                if request is None and request_path.is_file():
+                    request = json.loads(request_path.read_text())
+                    result = {
+                        "runId": request.get("runId", ""),
+                        "podRecreated": False,
+                        "unauthorizedSourceBlocked": False,
+                    }
+                    try:
+                        result["podRecreated"] = self._restart_stateful_pod(
+                            cluster.instance_id, request["namespace"], request["runtimeName"]
+                        )
+                        self._prove_unauthorized_source(
+                            stateful,
+                            scratch / "ca.crt",
+                            (scratch / "postgres-password").read_text(),
+                        )
+                        result["unauthorizedSourceBlocked"] = True
+                    except Exception as exc:  # noqa: BLE001 - report failure so the runner can clean up
+                        result["error"] = type(exc).__name__
+                    temporary = result_path.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(result))
+                    temporary.chmod(0o600)
+                    temporary.replace(result_path)
+                time.sleep(1)
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=30)
+                raise EnvironmentOperationError("stateful conformance timed out")
+            output_text = process.stdout.read() if process.stdout else ""
+            if process.returncode != 0:
+                raise EnvironmentOperationError(
+                    "stateful conformance failed: " + output_text.strip().splitlines()[-1]
+                )
+            if request is None:
+                raise EnvironmentOperationError(
+                    "stateful conformance did not request external checks"
+                )
+            self._verify_stateful_kubernetes_cleanup(
+                cluster.instance_id, request["namespace"], request["runtimeName"]
+            )
+            report = json.loads((output / "report.json").read_text())
+            if report.get("status") != "PASS" or report.get("cleanup", {}).get("status") != "PASS":
+                raise EnvironmentOperationError("stateful conformance did not pass with cleanup")
+            bucket = record.resolved_config["backend"]["records_bucket"]
+            prefix = (
+                f"tests/molejo/environments/{record.identity.environment_id}/"
+                f"conformance/stateful-application/{report['runId']}"
+            )
+            for filename, content_type in (
+                ("report.json", "application/json"),
+                ("junit.xml", "application/xml"),
+            ):
+                self.store.put_bytes(
+                    bucket, f"{prefix}/{filename}", (output / filename).read_bytes(), content_type
+                )
+        return {
+            "profile": report["profile"]["id"],
+            "status": report["status"],
+            "cleanup": report["cleanup"]["status"],
+            "run_id": report["runId"],
+            "evidence_prefix": f"s3://{bucket}/{prefix}/",
+            "secret_delivery": "materialized-kubernetes-secret",
+            "tls": "postgres-pass-through-verify-full",
+            "sql_write_read": "passed",
+            "pod_recreated": True,
+            "invalid_credential_rejected": True,
+            "unauthorized_source_rejected": True,
+            "volume_retained_then_deleted": True,
+            "fixture_cleanup": True,
+        }
+
+    def _generate_postgres_identity(self, scratch: Path, hostname: str) -> None:
+        extensions = scratch / "extensions.cnf"
+        extensions.write_text(
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n"
+            f"subjectAltName=DNS:{hostname}\n"
+        )
+        self._run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "2",
+                "-sha256",
+                "-subj",
+                "/CN=Molejo stateful lab CA",
+                "-keyout",
+                str(scratch / "ca.key"),
+                "-out",
+                str(scratch / "ca.crt"),
+            ],
+            timeout=60,
+        )
+        self._run(
+            [
+                "openssl",
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-sha256",
+                "-subj",
+                f"/CN={hostname}",
+                "-keyout",
+                str(scratch / "server.key"),
+                "-out",
+                str(scratch / "server.csr"),
+            ],
+            timeout=60,
+        )
+        self._run(
+            [
+                "openssl",
+                "x509",
+                "-req",
+                "-in",
+                str(scratch / "server.csr"),
+                "-CA",
+                str(scratch / "ca.crt"),
+                "-CAkey",
+                str(scratch / "ca.key"),
+                "-CAcreateserial",
+                "-days",
+                "2",
+                "-sha256",
+                "-extfile",
+                str(extensions),
+                "-out",
+                str(scratch / "server.crt"),
+            ],
+            timeout=60,
+        )
+
+    def _psql(
+        self,
+        ca: Path,
+        hostname: str,
+        port: int,
+        password: str,
+        statement: str,
+        *,
+        tuples: bool = False,
+    ) -> str:
+        arguments = ["psql", "-X", "-v", "ON_ERROR_STOP=1"]
+        if tuples:
+            arguments.extend(["-A", "-t"])
+        arguments.extend(
+            [
+                f"host={hostname} port={port} dbname=molejo user=molejo sslmode=verify-full sslrootcert={ca}",
+                "-c",
+                statement,
+            ]
+        )
+        result = subprocess.run(
+            arguments,
+            env={**os.environ, "PGPASSWORD": password},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise EnvironmentOperationError("external PostgreSQL command failed")
+        return result.stdout
+
+    def _expect_postgres_rejected(self, ca: Path, hostname: str, port: int, password: str) -> None:
+        result = subprocess.run(
+            [
+                "psql",
+                "-X",
+                f"host={hostname} port={port} dbname=molejo user=molejo sslmode=verify-full sslrootcert={ca}",
+                "-c",
+                "SELECT 1",
+            ],
+            env={**os.environ, "PGPASSWORD": password},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if result.returncode == 0:
+            raise EnvironmentOperationError("invalid PostgreSQL credential was accepted")
+
+    def _prove_unauthorized_source(self, stateful: dict[str, Any], ca: Path, password: str) -> None:
+        rule = self.ec2.describe_security_group_rules(
+            SecurityGroupRuleIds=[stateful["ingress_rule_id"]]
+        )["SecurityGroupRules"][0]
+        group_id = rule["GroupId"]
+        replacement = {
+            "SecurityGroupRuleId": stateful["ingress_rule_id"],
+            "SecurityGroupRule": {
+                "IpProtocol": "tcp",
+                "FromPort": stateful["node_port"],
+                "ToPort": stateful["node_port"],
+                "CidrIpv4": "203.0.113.1/32",
+                "Description": "Temporarily deny the authorized stateful test source",
+            },
+        }
+        self.ec2.modify_security_group_rules(GroupId=group_id, SecurityGroupRules=[replacement])
+        try:
+            try:
+                self._psql(ca, stateful["hostname"], stateful["node_port"], password, "SELECT 1")
+            except (EnvironmentOperationError, subprocess.TimeoutExpired):
+                pass
+            else:
+                raise EnvironmentOperationError("unauthorized PostgreSQL source was accepted")
+        finally:
+            replacement["SecurityGroupRule"]["CidrIpv4"] = stateful["authorized_cidr"]
+            replacement["SecurityGroupRule"]["Description"] = (
+                "Authorized PostgreSQL acceptance through Traefik"
+            )
+            self.ec2.modify_security_group_rules(GroupId=group_id, SecurityGroupRules=[replacement])
+
+    def _restart_stateful_pod(self, instance_id: str, namespace: str, runtime_name: str) -> bool:
+        script = f"""set -Eeuo pipefail
+old=$(k3s kubectl -n '{namespace}' get pod '{runtime_name}-0' -o jsonpath='{{.metadata.uid}}')
+k3s kubectl -n '{namespace}' delete pod '{runtime_name}-0' --wait=true
+k3s kubectl -n '{namespace}' rollout status statefulset/'{runtime_name}' --timeout=300s
+new=$(k3s kubectl -n '{namespace}' get pod '{runtime_name}-0' -o jsonpath='{{.metadata.uid}}')
+test "$old" != "$new"
+"""
+        command = self.ssm.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script]},
+            TimeoutSeconds=600,
+        )["Command"]["CommandId"]
+        self._wait_command(command, instance_id)
+        return True
+
+    def _verify_stateful_kubernetes_cleanup(
+        self, instance_id: str, namespace: str, runtime_name: str
+    ) -> None:
+        script = f"""set -Eeuo pipefail
+for kind in appdeployment statefulset service tcproute; do
+  test -z "$(k3s kubectl -n '{namespace}' get "$kind" '{runtime_name}' --ignore-not-found -o name)"
+done
+test -z "$(k3s kubectl -n '{namespace}' get pvc -l platform.molejo.dev/app-volume --ignore-not-found -o name)"
+"""
+        command = self.ssm.send_command(
+            InstanceIds=[instance_id],
+            DocumentName="AWS-RunShellScript",
+            Parameters={"commands": [script]},
+            TimeoutSeconds=300,
+        )["Command"]["CommandId"]
+        self._wait_command(command, instance_id)
 
     def _verify_database(
         self, record: EnvironmentRecord, database: dict[str, Any]

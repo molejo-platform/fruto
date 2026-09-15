@@ -8,6 +8,8 @@ const (
 	AlphaCoreVersion         = "v1"
 	HTTPPublicationProfileID = "http-publication"
 	HTTPPublicationVersion   = "v1"
+	StatefulProfileID        = "stateful-application"
+	StatefulVersion          = "v1"
 )
 
 type Status string
@@ -42,6 +44,16 @@ type PublicationConfig struct {
 	ProbeAddress          string
 	CAFile                string
 	ManageBinding         bool
+}
+
+type StatefulConfig struct {
+	Hostname        string
+	Port            int
+	CAFile          string
+	CertificatePEM  string
+	PrivateKeyPEM   string
+	Password        string
+	ExternalHookDir string
 }
 
 type TargetEvidence struct {
@@ -130,6 +142,17 @@ type RunOutputs struct {
 	PublicationBindingID       string                `json:"publicationBindingId,omitempty"`
 	PublicationBindingRevision int                   `json:"publicationBindingRevision,omitempty"`
 	PublicationAddresses       []PublicationEvidence `json:"publicationAddresses,omitempty"`
+	Stateful                   *StatefulEvidence     `json:"stateful,omitempty"`
+}
+
+type StatefulEvidence struct {
+	Hostname                  string `json:"hostname"`
+	Port                      int    `json:"port"`
+	MarkerPreserved           bool   `json:"markerPreserved"`
+	PodRecreated              bool   `json:"podRecreated"`
+	InvalidCredentialRejected bool   `json:"invalidCredentialRejected"`
+	UnauthorizedSourceBlocked bool   `json:"unauthorizedSourceBlocked"`
+	VolumeRetainedThenDeleted bool   `json:"volumeRetainedThenDeleted"`
 }
 
 type PublicationEvidence struct {

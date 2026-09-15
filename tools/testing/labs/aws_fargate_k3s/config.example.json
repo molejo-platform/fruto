@@ -66,5 +66,8 @@
     "root_disk_gib": 20,
     "k3s_version": "v1.33.4+k3s1",
     "credential_provider_version": "v1.33.0"
+  },
+  "stateful_application": {
+    "authorized_cidr": "203.0.113.10/32"
   }
 }

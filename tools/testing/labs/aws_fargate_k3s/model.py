@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 from dataclasses import asdict, dataclass
@@ -25,6 +26,7 @@ STAGES = (
     "cluster",
     "runtime",
     "stateless_application",
+    "stateful_application",
 )
 
 _ACCOUNT_RE = re.compile(r"\d{12}")
@@ -307,6 +309,11 @@ class ClusterConfig:
 
 
 @dataclass(frozen=True)
+class StatefulApplicationConfig:
+    authorized_cidr: str
+
+
+@dataclass(frozen=True)
 class CompositionConfig:
     schema_version: int
     composition: str
@@ -322,6 +329,7 @@ class CompositionConfig:
     control_plane_host: ControlPlaneHostConfig | None = None
     control_plane: ControlPlaneConfig | None = None
     cluster: ClusterConfig | None = None
+    stateful_application: StatefulApplicationConfig | None = None
 
     @classmethod
     def from_json(cls, document: str) -> CompositionConfig:
@@ -349,6 +357,7 @@ class CompositionConfig:
                 "control_plane_host",
                 "control_plane",
                 "cluster",
+                "stateful_application",
             },
             issues,
         )
@@ -367,6 +376,9 @@ class CompositionConfig:
         host = _parse_optional(root, "control_plane_host", _parse_host, issues)
         control_plane = _parse_optional(root, "control_plane", _parse_control_plane, issues)
         cluster = _parse_optional(root, "cluster", _parse_cluster, issues)
+        stateful_application = _parse_optional(
+            root, "stateful_application", _parse_stateful_application, issues
+        )
 
         if (
             host
@@ -428,6 +440,7 @@ class CompositionConfig:
             control_plane_host=host,
             control_plane=control_plane,
             cluster=cluster,
+            stateful_application=stateful_application,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -621,6 +634,27 @@ def _parse_cluster(value: Any, path: str, issues: list[ValidationIssue]) -> Clus
             "credential_provider_version", pattern=re.compile(r"v\d+\.\d+\.\d+")
         ),
     )
+
+
+def _parse_stateful_application(
+    value: Any, path: str, issues: list[ValidationIssue]
+) -> StatefulApplicationConfig:
+    reader = _Reader(value, path, {"authorized_cidr"}, issues)
+    authorized_cidr = reader.text("authorized_cidr")
+    if authorized_cidr:
+        try:
+            network = ipaddress.ip_network(authorized_cidr, strict=True)
+            if network.version != 4 or network.prefixlen != 32:
+                raise ValueError
+        except ValueError:
+            issues.append(
+                _issue(
+                    f"{path}.authorized_cidr",
+                    "invalid_value",
+                    "expected one authorized public IPv4 /32",
+                )
+            )
+    return StatefulApplicationConfig(authorized_cidr=authorized_cidr)
 
 
 def _platform_architecture(platform: str) -> str:
@@ -1036,6 +1070,12 @@ _STAGE_SECTIONS = {
     "cluster": ("cluster",),
     "runtime": ("control_plane", "cluster"),
     "stateless_application": ("domain", "control_plane", "cluster"),
+    "stateful_application": (
+        "domain",
+        "control_plane",
+        "cluster",
+        "stateful_application",
+    ),
 }
 
 _LIFECYCLE = (
@@ -1050,7 +1090,14 @@ _LIFECYCLE = (
         "database",
         "provided",
         "foundation",
-        ("database", "control_plane_host", "cluster", "runtime", "stateless_application"),
+        (
+            "database",
+            "control_plane_host",
+            "cluster",
+            "runtime",
+            "stateless_application",
+            "stateful_application",
+        ),
         "preserve",
     ),
     LifecycleEntry(
@@ -1058,7 +1105,7 @@ _LIFECYCLE = (
         "database",
         "provided",
         "foundation",
-        ("database", "control_plane_host", "control_plane", "cluster"),
+        ("database", "control_plane_host", "control_plane", "cluster", "stateful_application"),
         "preserve",
     ),
     LifecycleEntry(
@@ -1066,7 +1113,7 @@ _LIFECYCLE = (
         "registry",
         "environment",
         "registry",
-        ("artifact_publisher", "control_plane", "cluster"),
+        ("artifact_publisher", "control_plane", "cluster", "stateful_application"),
         "delete",
     ),
     LifecycleEntry("database", "database", "environment", "database", ("control_plane",), "delete"),
@@ -1075,7 +1122,7 @@ _LIFECYCLE = (
         "control_plane_host",
         "provided",
         "foundation",
-        ("control_plane_host", "stateless_application"),
+        ("control_plane_host", "stateless_application", "stateful_application"),
         "preserve",
     ),
     LifecycleEntry(
@@ -1083,7 +1130,7 @@ _LIFECYCLE = (
         "control_plane_host",
         "provided",
         "foundation",
-        ("control_plane_host", "stateless_application"),
+        ("control_plane_host", "stateless_application", "stateful_application"),
         "preserve",
     ),
     LifecycleEntry(
@@ -1091,7 +1138,7 @@ _LIFECYCLE = (
         "control_plane_host",
         "environment",
         "control_plane_host",
-        ("control_plane", "runtime", "stateless_application"),
+        ("control_plane", "runtime", "stateless_application", "stateful_application"),
         "delete",
     ),
     LifecycleEntry(
@@ -1099,7 +1146,7 @@ _LIFECYCLE = (
         "control_plane",
         "environment",
         "control_plane",
-        ("molejoctl", "console", "cluster_agent", "stateless_application"),
+        ("molejoctl", "console", "cluster_agent", "stateless_application", "stateful_application"),
         "delete",
     ),
     LifecycleEntry(
@@ -1107,7 +1154,13 @@ _LIFECYCLE = (
         "cluster",
         "environment",
         "cluster",
-        ("installer", "substrate_checks", "runtime", "stateless_application"),
+        (
+            "installer",
+            "substrate_checks",
+            "runtime",
+            "stateless_application",
+            "stateful_application",
+        ),
         "delete",
     ),
     LifecycleEntry(
@@ -1115,7 +1168,7 @@ _LIFECYCLE = (
         "runtime",
         "environment",
         "runtime",
-        ("control_plane", "cluster_agent", "stateless_application"),
+        ("control_plane", "cluster_agent", "stateless_application", "stateful_application"),
         "delete",
     ),
     LifecycleEntry(
@@ -1124,6 +1177,14 @@ _LIFECYCLE = (
         "environment",
         "stateless_application",
         ("conformance",),
+        "delete",
+    ),
+    LifecycleEntry(
+        "stateful_application",
+        "stateful_application",
+        "environment",
+        "stateful_application",
+        ("stateful_acceptance",),
         "delete",
     ),
 )

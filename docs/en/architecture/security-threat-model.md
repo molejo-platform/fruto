@@ -126,8 +126,10 @@ current Agent workload uses one ServiceAccount for runtime, observation, and
 discovery; those permissions are separate roles but not separate credentials.
 
 An external secret backend and operator-owned Kubernetes encryption-at-rest
-evidence are not configured in the current K3s installation. They remain
-optional capability state and do not make the core application loop unhealthy.
+evidence are not configured by the default K3s installation. The AWS disposable
+lab can explicitly select the DynamoDB Parameter adapter with least-privilege IAM
+for stateful conformance; other installations may use OpenBao or leave the optional
+capability unavailable. This does not make the core application loop unhealthy.
 
 ## Security invariants
 

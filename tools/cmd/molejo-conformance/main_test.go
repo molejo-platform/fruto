@@ -12,7 +12,7 @@ func TestProfileListAndPlan(t *testing.T) {
 	if code := run(context.Background(), []string{"profile", "list"}, &output, &diagnostics); code != 0 {
 		t.Fatalf("profile list exit=%d diagnostics=%s", code, diagnostics.String())
 	}
-	if !strings.Contains(output.String(), "alpha-core/v1") || !strings.Contains(output.String(), "http-publication/v1") {
+	if !strings.Contains(output.String(), "alpha-core/v1") || !strings.Contains(output.String(), "http-publication/v1") || !strings.Contains(output.String(), "stateful-application/v1") {
 		t.Fatalf("profile output=%q", output.String())
 	}
 

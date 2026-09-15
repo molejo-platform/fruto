@@ -5,8 +5,8 @@ This package contains the contracts and local environment lifecycle for the
 run on ECS Fargate, while application workloads run on a single-server K3s cluster.
 
 The version 1 configuration remains side-effect free. The runner implements the
-complete minimal path from environment reservation through a conformance-tested
-stateless application.
+complete minimal path from environment reservation through conformance-tested
+stateless and stateful applications.
 
 ## Inputs and stages
 
@@ -31,7 +31,9 @@ The supported `through` values are cumulative:
 5. `control_plane` also requires `control_plane`;
 6. `cluster` also requires `cluster`;
 7. `runtime` connects the configured Control Plane and cluster;
-8. `stateless_application` also requires `domain` and runs the application proof.
+8. `stateless_application` also requires `domain` and runs the HTTP application proof;
+9. `stateful_application` adds a source-restricted PostgreSQL TCP route and runs
+   the persistence and volume-lifecycle proof.
 
 Sections may be supplied early and are validated whenever present. Runtime and
 application settings intentionally reuse the existing sections so the local lab
@@ -84,7 +86,7 @@ locator immediately after the conditional DynamoDB reservation:
 tools/testing/aws-fargate-k3s-lab.sh setup \
   --config .local/aws-fargate-k3s/config.json \
   --locator-out .local/aws-fargate-k3s/environment.json \
-  --through stateless_application \
+  --through stateful_application \
   --profile cp-sandbox \
   --apply
 ```
@@ -168,13 +170,21 @@ passed acceptance.
   rule on the Control Plane ALB, and requires passing `alpha-core` and
   `http-publication` reports with cleanup. The stage owns the rule, target group,
   two security-group rules and DNS aliases; teardown preserves the shared ALB.
+- `stateful_application` reuses the public K3s node and Traefik Gateway with a
+  fixed TCP NodePort. Its Security Group rule admits one configured IPv4 `/32`;
+  no NLB or second EC2 instance is created. PostgreSQL terminates its own TLS
+  after the `TCPRoute`, while the Control Plane stores versioned secret values
+  in an environment-owned encrypted DynamoDB table. The compiled
+  `stateful-application/v1` profile proves a real SQL write, Pod recreation, read
+  on a new connection, invalid credentials, denied source, retained-volume
+  behavior, explicit volume deletion, and fixture cleanup.
 
 After OpenTofu reaches an empty state, teardown also checks the corresponding AWS
 APIs. The checks cover ECR repositories and policies, RDS instance/snapshots/backups,
 temporary probes, EC2 and volumes, secrets and parameters, service discovery, task
 definitions, and the ECS/ALB/IAM/log/DNS resources.
 
-An AWS run additionally needs OpenTofu 1.12.6, Docker Buildx, Go, and permissions
+An AWS run additionally needs OpenTofu 1.12.6, Docker Buildx, Go, OpenSSL, `psql`, and permissions
 for the resources above. The local gates use controlled adapters and require no
 credentials.
 

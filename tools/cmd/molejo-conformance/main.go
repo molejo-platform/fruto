@@ -112,6 +112,10 @@ func runConformance(parent context.Context, args []string, stdout, stderr io.Wri
 	if err != nil {
 		return err
 	}
+	stateful, err := options.stateful()
+	if err != nil {
+		return err
+	}
 	client, err := conformance.NewClient(options.endpoint, options.serverName, options.host, options.origin, options.caFile)
 	if err != nil {
 		return &usageError{message: err.Error()}
@@ -130,8 +134,8 @@ func runConformance(parent context.Context, args []string, stdout, stderr io.Wri
 	report, err := conformance.RunProfile(ctx, conformance.RunConfig{
 		RunID: runID, RunnerVersion: version, Revision: commit, Target: options.target(), Profile: profile,
 		Client: client, Password: password, Image: options.image, OutputDir: options.outputDir,
-		Publication: options.publication(),
-		Progress:    func(message string) { _, _ = fmt.Fprintln(stdout, "PASS", message) },
+		Publication: options.publication(), Stateful: stateful,
+		Progress: func(message string) { _, _ = fmt.Fprintln(stdout, "PASS", message) },
 	})
 	if report.RunID != "" {
 		_, _ = fmt.Fprintf(stdout, "Result: %s profile=%s/%s run=%s report=%s/report.json\n", report.Status, profile.ID, profile.Version, runID, options.outputDir)
@@ -213,6 +217,9 @@ type options struct {
 	publicationExactListenerHostname, publicationPoolListenerHostname string
 	publicationProbeAddress, publicationCAFile                        string
 	publicationManageBinding                                          bool
+	statefulHost, statefulCAFile, statefulCertificateFile             string
+	statefulPrivateKeyFile, statefulPasswordFile, statefulHookDir     string
+	statefulPort                                                      int
 	disposable                                                        bool
 	timeout                                                           time.Duration
 }
@@ -248,6 +255,13 @@ func parseOptions(command string, args []string, stderr io.Writer, requireRuntim
 	flags.StringVar(&value.publicationProbeAddress, "publication-probe-address", "", "host:port reached while preserving HTTPS SNI")
 	flags.StringVar(&value.publicationCAFile, "publication-ca-file", "", "CA that validates the publication certificate")
 	flags.BoolVar(&value.publicationManageBinding, "publication-manage-binding", false, "create and remove the binding on a disposable target")
+	flags.StringVar(&value.statefulHost, "stateful-host", "", "PostgreSQL hostname exercised by the stateful profile")
+	flags.IntVar(&value.statefulPort, "stateful-port", 0, "PostgreSQL TCP port exercised by the stateful profile")
+	flags.StringVar(&value.statefulCAFile, "stateful-ca-file", "", "CA that validates the PostgreSQL certificate")
+	flags.StringVar(&value.statefulCertificateFile, "stateful-certificate-file", "", "PostgreSQL server certificate file")
+	flags.StringVar(&value.statefulPrivateKeyFile, "stateful-private-key-file", "", "PostgreSQL server private key file")
+	flags.StringVar(&value.statefulPasswordFile, "stateful-password-file", "", "PostgreSQL password file")
+	flags.StringVar(&value.statefulHookDir, "stateful-external-hook-dir", "", "private directory used to coordinate environment-specific checks")
 	flags.DurationVar(&value.timeout, "timeout", 10*time.Minute, "run timeout")
 	if err := flags.Parse(args); err != nil {
 		return options{}, &usageError{message: err.Error()}
@@ -262,6 +276,26 @@ func parseOptions(command string, args []string, stderr io.Writer, requireRuntim
 		return options{}, &usageError{message: "endpoint, ca-file, password-file, image, and output are required"}
 	}
 	return value, nil
+}
+
+func (o options) stateful() (conformance.StatefulConfig, error) {
+	config := conformance.StatefulConfig{
+		Hostname: o.statefulHost, Port: o.statefulPort, CAFile: o.statefulCAFile, ExternalHookDir: o.statefulHookDir,
+	}
+	if o.profile != conformance.StatefulProfileID {
+		return config, nil
+	}
+	var err error
+	if config.CertificatePEM, err = readPrivateFile(o.statefulCertificateFile, "PostgreSQL certificate"); err != nil {
+		return conformance.StatefulConfig{}, err
+	}
+	if config.PrivateKeyPEM, err = readPrivateFile(o.statefulPrivateKeyFile, "PostgreSQL private key"); err != nil {
+		return conformance.StatefulConfig{}, err
+	}
+	if config.Password, err = readPrivateFile(o.statefulPasswordFile, "PostgreSQL password"); err != nil {
+		return conformance.StatefulConfig{}, err
+	}
+	return config, nil
 }
 
 func (o options) publication() conformance.PublicationConfig {
@@ -282,13 +316,20 @@ func (o options) target() conformance.Target {
 }
 
 func readSecret(path string) (string, error) {
+	return readPrivateFile(path, "owner password")
+}
+
+func readPrivateFile(path, label string) (string, error) {
+	if path == "" {
+		return "", fmt.Errorf("%s file is required", label)
+	}
 	contents, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read owner password: %w", err)
+		return "", fmt.Errorf("read %s: %w", label, err)
 	}
 	secret := strings.TrimSpace(string(contents))
 	if secret == "" {
-		return "", errors.New("owner password is empty")
+		return "", fmt.Errorf("%s is empty", label)
 	}
 	return secret, nil
 }

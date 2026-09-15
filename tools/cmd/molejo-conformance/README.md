@@ -46,6 +46,7 @@ revision embedded in the evidence.
 | --- | --- |
 | `alpha-core/v1` | Authentication, immutable application deployment, runtime readiness, current observability, withdrawal, tombstone behavior, and cleanup. |
 | `http-publication/v1` | One application published through an Exact hostname and a SubdomainPool hostname on the same port, real TLS verification, partial address removal, withdrawal, and cleanup. |
+| `stateful-application/v1` | PostgreSQL published over TCP with end-to-end TLS, real write/read across Pod recreation, rejected credentials and source, retained-volume observation, explicit volume deletion, and cleanup. |
 
 A profile version and fingerprint identify the executed contract. Infrastructure
 prerequisites such as platform installation, storage, metrics, Gateway, Registry,
@@ -72,6 +73,13 @@ Workspace and uses the active publication binding without replacing it:
 `--publication-manage-binding` is rejected for persistent targets. The runner
 still creates and removes its own projects, environments, applications, domains,
 grants, and deployments inside the supplied test boundary.
+
+The stateful profile is limited to disposable targets because it configures the
+`persistent-standard` storage binding for the fixture. The environment harness
+supplies TLS and password files plus a private hook directory. The profile writes
+only namespace and runtime identity to that directory so the harness can recreate
+the Pod and test the external network boundary; the files never contain secret
+material and are not part of the published report.
 
 Always provide `--cluster-id`. Provide `--cluster-uid` when it is known so the
 runner can reject a different Kubernetes cluster registered under stale local

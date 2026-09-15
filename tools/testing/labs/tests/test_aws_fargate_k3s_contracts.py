@@ -526,7 +526,7 @@ def test_each_output_rejects_unknown_payload_fields(output_type, component, data
 
 def test_lifecycle_preserves_provided_resources_and_owns_ecr_per_environment():
     resolved = resolve(
-        CompositionConfig.from_dict(example_dict()), "stateless_application", IDENTITY
+        CompositionConfig.from_dict(example_dict()), "stateful_application", IDENTITY
     )
     lifecycle = {entry.logical_resource: entry for entry in resolved.lifecycle}
 
@@ -545,6 +545,10 @@ def test_lifecycle_preserves_provided_resources_and_owns_ecr_per_environment():
     assert "stateless_application" in lifecycle["hosted_zone"].consumed_by
     assert "stateless_application" in lifecycle["control_plane_host"].consumed_by
     assert "stateless_application" in lifecycle["cluster_host"].consumed_by
+    assert "stateful_application" in lifecycle["hosted_zone"].consumed_by
+    assert "stateful_application" in lifecycle["control_plane_host"].consumed_by
+    assert "stateful_application" in lifecycle["cluster_host"].consumed_by
+    assert lifecycle["stateful_application"].on_environment_teardown == "delete"
 
 
 def test_contract_module_has_no_cloud_sdk_or_effect_adapter_imports():

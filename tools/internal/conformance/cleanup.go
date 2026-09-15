@@ -62,6 +62,22 @@ func cleanupResources(reporter *Reporter, client *Client) (CleanupResult, error)
 }
 
 func cleanupResource(ctx context.Context, client *Client, resource ResourceRecord) error {
+	if resource.Kind == "AppVolume" {
+		var volume struct {
+			Version int `json:"version"`
+		}
+		if err := client.Get(ctx, resource.CleanupPath, &volume); err != nil {
+			return err
+		}
+		var mutation struct {
+			Operation operation `json:"operation"`
+		}
+		headers := map[string]string{"If-Match": fmt.Sprint(volume.Version), "Idempotency-Key": resource.Headers["Idempotency-Key"]}
+		if err := client.Delete(ctx, resource.CleanupPath, &mutation, headers, http.StatusAccepted); err != nil {
+			return err
+		}
+		return waitOperation(ctx, client, mutation.Operation.ID)
+	}
 	if resource.Kind != "AppEnvironment" {
 		return client.Delete(ctx, resource.CleanupPath, nil, resource.Headers, http.StatusNoContent)
 	}
@@ -118,6 +134,13 @@ func validCleanupResource(resource ResourceRecord, report Report) bool {
 	case "AppEnvironment":
 		return match("api", "v1", "workspaces", report.Outputs.WorkspaceID, "projects", "*", "apps", "*", "environments", resource.ID) &&
 			reportHasResource(report, "Project", segments[5]) && reportHasResource(report, "App", segments[7])
+	case "AppVolume":
+		return match("api", "v1", "workspaces", report.Outputs.WorkspaceID, "projects", "*", "apps", "*", "environments", resource.ID, "volume") &&
+			reportHasResource(report, "Project", segments[5]) && reportHasResource(report, "App", segments[7]) && reportHasResource(report, "AppEnvironment", resource.ID)
+	case "Parameter":
+		return match("api", "v1", "workspaces", report.Outputs.WorkspaceID, "parameters", resource.ID)
+	case "StorageBinding":
+		return resource.ID == "persistent-standard" && match("api", "v1", "admin", "clusters", report.Target.ClusterID, "bindings", "storage", resource.ID)
 	case "PublicationBinding":
 		return resource.ID == report.Outputs.PublicationBindingID && match("api", "v1", "admin", "clusters", report.Target.ClusterID, "bindings", "publication", "http")
 	case "PublicationDomain":
@@ -149,7 +172,7 @@ func validCleanupHeaders(resource ResourceRecord) bool {
 				return false
 			}
 		case "Idempotency-Key":
-			if resource.Kind != "AppEnvironment" || !strings.HasPrefix(value, "conformance-"+resource.RunID+"-") || len(value) > 255 {
+			if (resource.Kind != "AppEnvironment" && resource.Kind != "AppVolume") || !strings.HasPrefix(value, "conformance-"+resource.RunID+"-") || len(value) > 255 {
 				return false
 			}
 		default:
@@ -160,7 +183,7 @@ func validCleanupHeaders(resource ResourceRecord) bool {
 		return len(resource.Headers) == 0
 	}
 	_, hasVersion := resource.Headers["If-Match"]
-	if resource.Kind == "AppEnvironment" {
+	if resource.Kind == "AppEnvironment" || resource.Kind == "AppVolume" {
 		_, hasIdempotencyKey := resource.Headers["Idempotency-Key"]
 		return hasVersion && hasIdempotencyKey
 	}

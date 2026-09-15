@@ -7,9 +7,20 @@ import (
 )
 
 func Profiles() []Profile {
-	profiles := []Profile{alphaCoreProfile(), httpPublicationProfile()}
+	profiles := []Profile{alphaCoreProfile(), httpPublicationProfile(), statefulProfile()}
 	sort.Slice(profiles, func(i, j int) bool { return profiles[i].ID < profiles[j].ID })
 	return profiles
+}
+
+func statefulProfile() Profile {
+	return Profile{
+		ID: StatefulProfileID, Version: StatefulVersion,
+		Description: "Molejo stateful PostgreSQL lifecycle with TCP TLS, persistence, and volume cleanup",
+		Scenarios: []Scenario{{
+			ID: "postgresql-persistence", Description: "publish PostgreSQL, preserve data across Pod recreation, and delete its retained volume",
+			Required: true, Timeout: 15 * time.Minute, Run: runStatefulJourney,
+		}},
+	}
 }
 
 func httpPublicationProfile() Profile {

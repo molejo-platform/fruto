@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
@@ -378,14 +380,30 @@ func runDeliveryWorker() error {
 }
 
 func parameterSecretStore() (parameters.SecretValueStore, []byte, error) {
+	table := strings.TrimSpace(os.Getenv("MOLEJO_PARAMETER_DYNAMODB_TABLE"))
+	if table != "" && strings.TrimSpace(os.Getenv("MOLEJO_OPENBAO_ADDR")) != "" {
+		return nil, nil, fmt.Errorf("configure only one parameter secret backend")
+	}
 	backend, err := openBaoStore()
 	if err != nil {
 		return nil, nil, err
 	}
+	if table != "" {
+		config, loadErr := awsconfig.LoadDefaultConfig(context.Background())
+		if loadErr != nil {
+			return nil, nil, fmt.Errorf("load AWS configuration: %w", loadErr)
+		}
+		backend, err = parameters.NewDynamoDB(table, dynamodb.NewFromConfig(config))
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if _, unavailable := backend.(parameters.UnavailableStore); unavailable {
 		return backend, nil, nil
 	}
-	fingerprintKey, err := readSecretFile("MOLEJO_PARAMETER_FINGERPRINT_KEY_FILE")
+	fingerprintKey, err := readSecretFileOrEnv(
+		"MOLEJO_PARAMETER_FINGERPRINT_KEY_FILE", "MOLEJO_PARAMETER_FINGERPRINT_KEY",
+	)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -393,6 +411,13 @@ func parameterSecretStore() (parameters.SecretValueStore, []byte, error) {
 		return nil, nil, fmt.Errorf("MOLEJO_PARAMETER_FINGERPRINT_KEY_FILE must contain at least 32 bytes")
 	}
 	return backend, []byte(fingerprintKey), nil
+}
+
+func readSecretFileOrEnv(fileEnv, valueEnv string) (string, error) {
+	if value := os.Getenv(valueEnv); value != "" {
+		return value, nil
+	}
+	return readSecretFile(fileEnv)
 }
 
 func openBaoStore() (parameters.SecretValueStore, error) {

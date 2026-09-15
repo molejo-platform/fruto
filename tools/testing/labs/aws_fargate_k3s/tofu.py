@@ -22,6 +22,8 @@ STACKS = {
     "runtime": ROOT / "tools/testing/labs/opentofu/aws-fargate-k3s-runtime",
     "stateless_application": ROOT
     / "tools/testing/labs/opentofu/aws-fargate-k3s-stateless-application",
+    "stateful_application": ROOT
+    / "tools/testing/labs/opentofu/aws-fargate-k3s-stateful-application",
 }
 TOFU_VERSION = "1.12.6"
 
