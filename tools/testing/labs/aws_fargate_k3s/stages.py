@@ -451,7 +451,11 @@ class AwsStageActions:
                     try:
                         operation(Id=resource_id)
                     except ClientError as exc:
-                        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+                        if exc.response["Error"]["Code"] not in {
+                            "ResourceNotFoundException",
+                            "ServiceNotFound",
+                            "NamespaceNotFound",
+                        }:
                             raise
                     else:
                         raise EnvironmentOperationError(
