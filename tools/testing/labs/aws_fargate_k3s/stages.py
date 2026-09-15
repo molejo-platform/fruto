@@ -435,9 +435,13 @@ class AwsStageActions:
                         raise EnvironmentOperationError(
                             "cluster teardown left its instance profile"
                         )
-            self._require_parameter_absent(
-                f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
-            )
+            cluster_output = f"/molejo/labs/{record.identity.environment_id}/outputs/cluster"
+            try:
+                self.ssm.delete_parameter(Name=cluster_output)
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "ParameterNotFound":
+                    raise
+            self._require_parameter_absent(cluster_output)
             return {"instance_absent": True, "volume_absent": True, "role_absent": True}
         if stage == "runtime":
             if proof:
