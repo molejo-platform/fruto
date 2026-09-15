@@ -121,6 +121,12 @@ a stopped local process. It inspects the remote journal and states before contin
 the same operation; it does not implement a distributed takeover. `status` performs
 no remote writes.
 
+Mutating commands print each durable operation phase to standard error as soon as it
+is recorded, for example `[teardown abcde] database_destroy_intent`. Standard output
+remains available for the setup locator JSON. A failed SSM command reports its command
+ID, instance ID, terminal status and response code so the operator can inspect that
+invocation directly; remote output is not echoed because it may contain sensitive data.
+
 Teardown destroys every environment-owned stage in reverse order, removes runtime
 secrets and temporary Kubernetes edge resources, and then proves the providerless
 environment state. It preserves Foundation inputs and retained S3 evidence, and

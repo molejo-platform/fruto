@@ -2821,10 +2821,14 @@ rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molej
                 raise
             if invocation["Status"] in terminal:
                 if invocation["Status"] != "Success":
-                    raise EnvironmentOperationError("remote command failed")
+                    raise EnvironmentOperationError(
+                        f"remote command {command_id} failed on {instance_id} "
+                        f"({invocation['Status']}, response code "
+                        f"{invocation.get('ResponseCode', 'unknown')})"
+                    )
                 return invocation
             time.sleep(5)
-        raise EnvironmentOperationError("remote command timed out")
+        raise EnvironmentOperationError(f"remote command {command_id} timed out on {instance_id}")
 
     def _verify_host(
         self,

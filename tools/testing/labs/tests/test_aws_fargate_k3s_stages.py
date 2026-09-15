@@ -282,6 +282,11 @@ class CapturingSSM:
         return {"Command": {"CommandId": "command"}}
 
 
+class FailedSSM:
+    def get_command_invocation(self, **_kwargs):
+        return {"Status": "Failed", "ResponseCode": 1}
+
+
 def heredoc(script, path):
     marker = f"cat >{path} <<'EOF'\n"
     return script.split(marker, 1)[1].split("\nEOF\n", 1)[0]
@@ -324,6 +329,20 @@ def test_http_edge_uses_the_product_gateway_policy_and_minimal_traefik():
             "selector": {"matchLabels": {"platform.molejo.dev/http-publication": "enabled"}},
         }
     assert "trap 'rm -f /tmp/edge.key /tmp/edge.crt' EXIT" in actions.ssm.script
+
+
+def test_remote_command_failure_reports_safe_diagnostic_identifiers():
+    actions = object.__new__(AwsStageActions)
+    actions.ssm = FailedSSM()
+
+    with pytest.raises(
+        EnvironmentOperationError,
+        match=(
+            r"remote command command-123 failed on i-0123456789abcdef0 "
+            r"\(Failed, response code 1\)"
+        ),
+    ):
+        actions._wait_command("command-123", "i-0123456789abcdef0")
 
 
 def test_stateless_teardown_preserves_the_shared_alb_and_removes_owned_routing():

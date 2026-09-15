@@ -249,7 +249,7 @@ def manager(store, states, ids):
     )
 
 
-def stage_manager(store, states, stages, actions, ids):
+def stage_manager(store, states, stages, actions, ids, progress=None):
     values = iter(ids)
     return EnvironmentManager(
         store,
@@ -258,6 +258,7 @@ def stage_manager(store, states, stages, actions, ids):
         stage_actions=actions,
         id_generator=lambda: next(values),
         clock=lambda: "2026-09-14T20:00:00Z",
+        progress=progress,
     )
 
 
@@ -401,6 +402,28 @@ def test_setup_through_control_plane_host_runs_each_owned_stage_once():
     ]
     assert stages.applies == ["registry", "database", "control_plane_host"]
     assert actions.verified == ["registry", "database", "control_plane_host"]
+
+
+def test_progress_reports_durable_operation_phases():
+    store = FakeStore()
+    environment_states = FakeStateFactory()
+    stages = FakeManagedFactory()
+    actions = FakeStageActions()
+    progress = []
+    value = stage_manager(
+        store,
+        environment_states,
+        stages,
+        actions,
+        ["aaaaa"],
+        lambda action, environment_id, phase: progress.append((action, environment_id, phase)),
+    )
+
+    value.setup(complete_config(), lambda _locator: None, "registry")
+
+    assert ("setup", "aaaaa", "registry_apply_intent") in progress
+    assert ("setup", "aaaaa", "registry_verify_intent") in progress
+    assert progress[-1] == ("setup", "aaaaa", "completed")
 
 
 def test_advance_reuses_environment_and_only_applies_missing_stages():

@@ -51,6 +51,7 @@ class EnvironmentManager:
         id_generator: Callable[[], str] | None = None,
         clock: Callable[[], str] = utc_now,
         operation_guard: Callable[[str], Any] | None = None,
+        progress: Callable[[str, str, str], None] | None = None,
     ):
         self.store = store
         self.state_factory = state_factory
@@ -59,6 +60,7 @@ class EnvironmentManager:
         self.id_generator = id_generator or self._random_id
         self.clock = clock
         self.operation_guard = operation_guard or (lambda _environment_id: nullcontext())
+        self.progress = progress or (lambda _action, _environment_id, _phase: None)
 
     def setup(
         self,
@@ -540,6 +542,10 @@ class EnvironmentManager:
         self.store.put_json(
             locator.records_bucket, locator.operation_key(operation.operation_id), updated.to_dict()
         )
+        try:
+            self.progress(updated.action, updated.environment_id, updated.phase)
+        except OSError:
+            pass
         return updated
 
     def _record_failure(

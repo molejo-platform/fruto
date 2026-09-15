@@ -126,7 +126,12 @@ def _manager(store: AwsEnvironmentStore, profile: str) -> EnvironmentManager:
         stage_factory=stage_factory,
         stage_actions=actions,
         operation_guard=_local_operation_guard,
+        progress=_report_progress,
     )
+
+
+def _report_progress(action: str, environment_id: str, phase: str) -> None:
+    print(f"[{action} {environment_id}] {phase}", file=sys.stderr, flush=True)
 
 
 @contextmanager
