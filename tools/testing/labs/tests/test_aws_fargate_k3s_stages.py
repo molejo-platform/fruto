@@ -102,6 +102,93 @@ def test_stateless_verification_requires_the_owned_routing_topology():
         actions._verify_stateless_application(stage_record(), {"resource_addresses": []})
 
 
+class StableWaiter:
+    def wait(self, **_kwargs):
+        return None
+
+
+class StatefulControlPlaneECS:
+    def __init__(self):
+        self.described_task = ""
+        self.registered = None
+
+    def describe_services(self, **_kwargs):
+        return {
+            "services": [
+                {
+                    "taskDefinition": "incomplete-stateful-definition",
+                    "deployments": [
+                        {
+                            "status": "PRIMARY",
+                            "rolloutState": "IN_PROGRESS",
+                            "taskDefinition": "incomplete-stateful-definition",
+                        },
+                        {
+                            "status": "ACTIVE",
+                            "rolloutState": "COMPLETED",
+                            "taskDefinition": "active-runtime-definition",
+                        },
+                    ],
+                }
+            ]
+        }
+
+    def describe_task_definition(self, *, taskDefinition):
+        self.described_task = taskDefinition
+        return {
+            "taskDefinition": {
+                "taskRoleArn": "task-role",
+                "executionRoleArn": "execution-role",
+                "networkMode": "awsvpc",
+                "containerDefinitions": [
+                    {
+                        "name": "control-plane-api",
+                        "environment": [{"name": "MOLEJO_HTTP_ADDR", "value": ":8081"}],
+                        "secrets": [],
+                    }
+                ],
+                "cpu": "512",
+                "memory": "1024",
+                "runtimePlatform": {"cpuArchitecture": "ARM64"},
+            }
+        }
+
+    def register_task_definition(self, **kwargs):
+        self.registered = kwargs
+        return {"taskDefinition": {"taskDefinitionArn": "stateful-definition"}}
+
+    def update_service(self, **_kwargs):
+        return None
+
+    def get_waiter(self, _name):
+        return StableWaiter()
+
+
+def test_stateful_control_plane_extends_the_active_runtime_definition():
+    actions = object.__new__(AwsStageActions)
+    actions.ecs = StatefulControlPlaneECS()
+    actions._control_plane_infra = lambda _record: {
+        "cluster_arn": "cluster",
+        "service_name": "service",
+    }
+    stateful = {
+        "secret_table_name": "table",
+        "hostname": "pg.example.invalid",
+        "node_port": 30432,
+        "fingerprint_parameter_name": "/fingerprint",
+    }
+
+    actions._enable_stateful_control_plane(stage_record(), stateful)
+
+    assert actions.ecs.described_task == "active-runtime-definition"
+    environment = {
+        item["name"]: item["value"]
+        for item in actions.ecs.registered["containerDefinitions"][0]["environment"]
+    }
+    assert environment["MOLEJO_HTTP_ADDR"] == ":8081"
+    assert environment["MOLEJO_PARAMETER_DYNAMODB_TABLE"] == "table"
+
+
 class ProbeStore:
     def __init__(self, events, initial=None):
         self.events = events

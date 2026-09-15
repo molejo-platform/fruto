@@ -2673,7 +2673,16 @@ rm -f /tmp/molejo-private-probe-baseline /tmp/molejo-private-probe-ok /tmp/molej
         self, record: EnvironmentRecord, stateful: dict[str, Any]
     ) -> None:
         control = self._control_plane_infra(record)
-        current = self.ecs.describe_task_definition(taskDefinition=control["task_definition_arn"])[
+        service = self.ecs.describe_services(
+            cluster=control["cluster_arn"], services=[control["service_name"]]
+        )["services"][0]
+        task_definition = service["taskDefinition"]
+        for deployment in service.get("deployments", []):
+            if deployment.get("rolloutState") == "COMPLETED":
+                task_definition = deployment["taskDefinition"]
+                if deployment.get("status") == "PRIMARY":
+                    break
+        current = self.ecs.describe_task_definition(taskDefinition=task_definition)[
             "taskDefinition"
         ]
         containers = current["containerDefinitions"]
@@ -2834,6 +2843,7 @@ k3s kubectl -n molejo-system wait gateway/molejo --for=condition=Programmed --ti
         username, password = base64.b64decode(token["authorizationToken"]).decode().split(":", 1)
         docker_config = Path(tempfile.mkdtemp(prefix="molejo-postgres-docker-"))
         docker_config.chmod(0o700)
+        self._link_buildx_plugin(docker_config)
         env = {**os.environ, "DOCKER_CONFIG": str(docker_config)}
         try:
             self._run(
